@@ -52,9 +52,20 @@ export function isGroupLesson(lesson) {
   return lesson.lessonType === 'group' && (lesson.groupSize ?? 2) > 1;
 }
 
+export const GROUP_RATE_TIERS = [2, 3, 4, 5];
+
+export function instructorRateTier(lesson) {
+  return isGroupLesson(lesson) ? Math.min(lesson.groupSize ?? 2, 5) : 1;
+}
+
+export function groupRateFor(instructor, size) {
+  return instructor.groupRates == null ? instructor.pricePerGroupLesson : instructor.groupRates[size];
+}
+
 export function instructorRateCents(instructor, lesson, config) {
   const individualRate = instructor.pricePerLesson ?? config.instructorRateDefault;
-  const rate = isGroupLesson(lesson) ? instructor.pricePerGroupLesson ?? individualRate : individualRate;
+  const tier = instructorRateTier(lesson);
+  const rate = tier > 1 ? groupRateFor(instructor, tier) ?? individualRate : individualRate;
   return moneyCents(rate);
 }
 
