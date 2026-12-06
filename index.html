@@ -432,15 +432,9 @@ td.name-cell .name-inner{display:flex;align-items:center;gap:10px;}
 }
 .app-mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:0.94em;}
 .nav-badge{margin-left:auto;background:var(--danger);color:#fff;border-radius:20px;padding:1px 7px;font-size:10.5px;font-weight:800;}
-@keyframes payPulse{0%,100%{box-shadow:0 0 0 0 rgba(230,57,70,0.55);}50%{box-shadow:0 0 0 5px rgba(230,57,70,0);}}
-.pay-toggle.overdue{border-color:var(--danger);color:var(--danger);background:rgba(230,57,70,0.12);animation:payPulse 2s infinite;}
-.pay-toggle{background:var(--navy);border:1.5px solid var(--navy-4);color:var(--mist-dim);border-radius:6px;padding:3px 8px;font-size:11px;font-weight:800;flex-shrink:0;transition:all .12s;}
-.pay-toggle.paid{background:rgba(47,168,79,0.18);border-color:var(--ok);color:var(--ok);}
-.pay-toggle:not(.paid):hover{border-color:var(--warn);color:var(--warn);}
 
 /* cele dotykowe — przy rękawicach i na mrozie 22 px to za mało */
 @media (pointer:coarse){
-  .pay-toggle{min-width:44px;min-height:44px;font-size:14px;padding:6px 10px;}
   .icon-btn{min-height:40px;padding:8px 12px;}
   .note-del{min-width:40px;min-height:40px;font-size:16px;}
   .choice-chip,.instr-chip{min-height:44px;display:flex;align-items:center;justify-content:center;}
@@ -470,10 +464,11 @@ td.name-cell .name-inner{display:flex;align-items:center;gap:10px;}
 .lesson-state.due{color:var(--warn);}
 .lesson-state.overdue{color:#ff858e;}
 .lesson-meta .icon-btn{font-size:11.5px;padding:3px 7px;white-space:normal;}
-.lesson-meta .payment-status-btn{min-height:28px;}
-.payment-method-buttons{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:12px 0;}
-.payment-method-buttons .btn{width:100%;padding:9px;white-space:normal;}
-@media(pointer:coarse){.lesson-meta .payment-status-btn{min-height:40px;}}
+.lesson-meta .payment-status-btn,.payment-status-btn{min-height:44px;padding:7px 12px;font-size:14px;font-weight:800;line-height:1.25;}
+.payment-status-btn.due,.payment-status-btn.overdue{background:#ffcf61;color:#102031;border-color:#ffcf61;}
+.payment-status-btn.due:hover,.payment-status-btn.overdue:hover{background:#ffe5a0;color:#102031;}
+.payment-status-btn.overdue{background:#ff9da7;border-color:#ff9da7;}
+.payment-status-btn:disabled{opacity:.55;}
 .schedule-toolbar{display:flex;align-items:center;justify-content:space-between;gap:6px 12px;flex-wrap:wrap;margin-bottom:12px;}
 .schedule-toolbar label{display:flex;align-items:center;gap:8px;max-width:100%;flex-wrap:wrap;font-size:13px;color:var(--mist);}
 .schedule-toolbar select,.group-rate-table input{max-width:100%;min-width:0;background:var(--navy);color:var(--snow);border:1px solid var(--navy-4);border-radius:8px;padding:7px 10px;font:inherit;}
@@ -1258,7 +1253,7 @@ if ('serviceWorker' in navigator) {
            • przerysowanie z bazy nie kasuje wpisywanej notatki/ustawień
            • większe cele dotykowe, obsługa klawiatury, zoom niezablokowany
 ===================================================================== */
-const APP_VERSION = '1.29.4';
+const APP_VERSION = '1.29.5';
 document.querySelectorAll('.app-version').forEach(el => el.textContent = 'v' + APP_VERSION);
 
 const LEVELS = [
@@ -2365,13 +2360,13 @@ function schedulePaymentStatus(lesson, canManage){
   const id = escAttr(lesson.id);
   if(lesson.paymentStatus==='paid'){
     return canManage && currentUser.role==='operator'
-      ? `<button type="button" class="icon-btn lesson-state paid payment-status-btn" aria-haspopup="dialog" title="Korekta lub zwrot wpłaty" onclick="openPaymentCorrection('${id}',true)">✓ Opłacone</button>`
+      ? `<button type="button" class="icon-btn lesson-state paid payment-status-btn" title="Oznacz jako nieopłacone" onclick="markPaymentUnpaid('${id}',this)">✓ Opłacone</button>`
       : '<span class="lesson-state paid">✓ Opłacone</span>';
   }
   if(lesson.paymentStatus==='refunded') return '<span class="lesson-state">Zwrócono</span>';
   if(payable(lesson,settings)){
     const overdue = isOverdue(lesson);
-    if(canManage) return `<button type="button" class="icon-btn lesson-state ${overdue?'overdue':'due'} payment-status-btn" aria-haspopup="dialog" title="${overdue?'Zaległa płatność':'Zapisz wpłatę'}" onclick="openPayModal('${id}',true)">Do zapłaty</button>`;
+    if(canManage) return `<button type="button" class="icon-btn lesson-state ${overdue?'overdue':'due'} payment-status-btn" title="${overdue?'Zapisz zaległą wpłatę':'Zapisz pełną wpłatę'}" onclick="markPaymentPaid('${id}',this)">Do zapłaty</button>`;
     return '<span class="lesson-state due">Do zapłaty</span>';
   }
   if(lesson.status==='planned' && lessonEndsAtMs(lesson)<=Date.now()){
@@ -2388,12 +2383,12 @@ function paymentControl(l, canManage){
     const method = PAYMENT_METHODS[l.paymentMethod];
     return paymentBadge('paid') + (method ? ' <span>' + method + '</span>' : '') +
       (currentUser.role==='operator'
-        ? ` <button class="icon-btn" onclick="openPaymentCorrection('${escAttr(l.id)}')">Korekta / zwrot</button>` : '');
+        ? ` <button type="button" class="icon-btn" onclick="markPaymentUnpaid('${escAttr(l.id)}',this)">Oznacz jako nieopłacone</button> <button type="button" class="icon-btn" onclick="openRefundModal('${escAttr(l.id)}')">Zapisz zwrot</button>` : '');
   }
   if(l.status==='cancelled' || l.status==='noshow') return '<span class="badge">Bez należności</span>';
   if(priceCents(l)===0) return '<span class="badge">Bezpłatne</span>';
   if(canManage && payable(l, settings)){
-    return `<button class="pay-toggle ${isOverdue(l)?'overdue':''}" onclick="openPayModal('${escAttr(l.id)}')" aria-label="Rozlicz pełną kwotę">zł</button>`;
+    return `<button type="button" class="icon-btn payment-status-btn ${isOverdue(l)?'overdue':'due'}" onclick="markPaymentPaid('${escAttr(l.id)}',this)">Do zapłaty</button>`;
   }
   if(canManage && l.status==='planned' && lessonEndsAtMs(l)<=Date.now()){
     return `<button class="icon-btn" onclick="markLessonCompleted('${escAttr(l.id)}')">Potwierdź odbycie</button>`;
@@ -2724,7 +2719,7 @@ function renderPaymentsPage(main){
           <td>${esc(l.instructorName)}</td>
           <td><b>${fmtMoney(lessonPrice(l))}</b></td>
           <td><span class="badge" style="background:#E6394622;color:#E63946;">${fmtOverdue(overdueMinutes(l))}</span></td>
-          <td><button class="btn btn-primary" style="padding:7px 12px;font-size:13px;" onclick="openPayModal('${escAttr(l.id)}')">Rozlicz</button></td>
+          <td><button class="btn btn-primary" style="padding:7px 12px;font-size:13px;" onclick="markPaymentPaid('${escAttr(l.id)}',this)">Rozlicz</button></td>
         </tr>`).join('')}
       </tbody></table></div>
     </div>` : ''}
@@ -2755,43 +2750,46 @@ function renderPaymentsPage(main){
 }
 
 let paymentDraft = null;
+const pendingPayments = new Set();
 const MAX_PAYMENT_LESSONS = 400;
 
-function openPaymentDialog(records, mode, quick = false){
+function makePaymentDraft(records, kind){
+  return {kind, rows:records.map(l=>({
+    id:l.id, cents:kind==='payment' ? priceCents(l) : l.paidAmountCents ?? priceCents(l),
+    lastEvent:l.paymentEventId ?? null, paidAt:timestampMs(l.paidAt)
+  }))};
+}
+
+function openPaymentDialog(records, kind){
   if(records.length===0){ showToast('Brak odbytych zajęć do rozliczenia'); return; }
   if(records.length>MAX_PAYMENT_LESSONS){ showToast('Jedno rozliczenie może obejmować do 400 zajęć. Rozlicz mniejszą grupę.'); return; }
   const first = records[0];
-  const total = totalCents(records, mode==='payment' ? priceCents : l=>l.paidAmountCents ?? priceCents(l));
-  const quickPayment = mode==='payment' && quick;
-  const quickCorrection = mode==='correction' && quick;
-  paymentDraft = {mode, quickPayment, saving:false, rows:records.map(l=>({
-    id:l.id, cents:mode==='payment' ? priceCents(l) : l.paidAmountCents ?? priceCents(l),
-    lastEvent:l.paymentEventId ?? null, paidAt:timestampMs(l.paidAt)
-  }))};
+  const draft = makePaymentDraft(records,kind);
+  const total = draft.rows.reduce((sum,row)=>sum+(row.cents ?? 0),0);
+  paymentDraft = draft;
   document.getElementById('pay-modal-content').innerHTML = `
-    <h3 id="pay-title" tabindex="-1">${mode==='payment' ? 'Rozlicz wpłatę' : 'Korekta lub zwrot'}</h3>
+    <h3 id="pay-title">${kind==='refund' ? 'Zapisz pełny zwrot' : 'Rozlicz zajęcia kursanta'}</h3>
     <p>${esc(first.studentName)} · ${records.length===1 ? fmtDatePL(first.date) + ' ' + esc(first.time) : records.length + ' odbytych zajęć'}</p>
     <p>Pełna kwota <strong>${fmtMoney(total/100)}</strong></p>
-    ${quickPayment ? `<div class="opt-label" id="quick-payment-label">Zapisz pełną wpłatę wybraną metodą</div>
-      <div class="payment-method-buttons" role="group" aria-labelledby="quick-payment-label">
-        ${Object.entries(PAYMENT_METHODS).map(([id,label])=>`<button type="button" class="btn btn-primary payment-submit" onclick="confirmPayment('${id}')">${label}</button>`).join('')}
-      </div>` : mode==='payment' ? `<div class="field"><label for="pay-method">Metoda wpłaty</label>
-      <select id="pay-method" required><option value="">Wybierz metodę</option>${Object.entries(PAYMENT_METHODS).map(([id,label])=>`<option value="${id}">${label}</option>`).join('')}</select>
-    </div>` : `<div class="field"><label for="pay-kind">Co się stało?</label>
-      <select id="pay-kind" onchange="document.getElementById('pay-refund-fields').hidden=this.value!=='refund'"><option value="">Wybierz operację</option><option value="void" ${quickCorrection?'selected':''}>Oznacz jako nieopłacone (korekta)</option><option value="refund">Zwrócono pełną kwotę</option></select>
-    </div><div class="field" id="pay-refund-fields" hidden><label for="pay-refund-method">Metoda zwrotu</label>
+    ${kind==='refund' ? `<div class="field"><label for="pay-refund-method">Metoda zwrotu</label>
       <select id="pay-refund-method"><option value="">Wybierz metodę</option>${Object.entries(PAYMENT_METHODS).map(([id,label])=>`<option value="${id}">${label}</option>`).join('')}</select>
-    </div><div class="field"><label for="pay-reason">Powód</label><input id="pay-reason" maxlength="160" required></div>`}
-    ${quickPayment ? '' : '<button type="button" class="btn btn-primary payment-submit" id="pay-confirm" onclick="confirmPayment()">Zapisz</button>'}
-    <button class="btn btn-outline" onclick="closePayModal()">Anuluj</button>`;
+    </div><div class="field"><label for="pay-reason">Powód zwrotu</label><input id="pay-reason" maxlength="160" required></div>` : ''}
+    <button type="button" class="btn btn-primary" id="pay-confirm" onclick="confirmPayment(this)">${kind==='refund' ? 'Zapisz zwrot' : 'Oznacz jako opłacone'}</button>
+    <button type="button" class="btn btn-outline" onclick="closePayModal()">Anuluj</button>`;
   document.getElementById('pay-modal-backdrop').classList.add('active');
-  if(quick) document.getElementById(quickCorrection ? 'pay-reason' : 'pay-title').focus();
 }
 
-window.openPayModal = function(id, quick = false){
+window.markPaymentPaid = async function(id, button){
   const lesson = lessons.find(l=>l.id===id);
-  if(lesson && payable(lesson, settings)) openPaymentDialog([lesson],'payment',quick);
-  else showToast('Najpierw oznacz zakończone zajęcia jako odbyte.');
+  if(!lesson || !payable(lesson,settings)) return;
+  await savePayment(makePaymentDraft([lesson],'payment'),button);
+};
+
+window.markPaymentUnpaid = async function(id, button){
+  const lesson = lessons.find(l=>l.id===id);
+  if(currentUser?.role!=='operator' || lesson?.paymentStatus!=='paid' || pendingPayments.has(id)) return;
+  if(!confirm(`Oznaczyć zajęcia jako nieopłacone? ${lesson.studentName}, ${fmtDatePL(lesson.date)} o ${lesson.time}.`)) return;
+  await savePayment(makePaymentDraft([lesson],'void'),button);
 };
 
 window.payAllForStudent = function(name, phone){
@@ -2799,9 +2797,9 @@ window.payAllForStudent = function(name, phone){
   openPaymentDialog(lessons.filter(l=>payable(l, settings) && studentKey(l.studentName,l.studentPhone)===key),'payment');
 };
 
-window.openPaymentCorrection = function(id, quick = false){
+window.openRefundModal = function(id){
   const lesson = lessons.find(l=>l.id===id);
-  if(currentUser.role==='operator' && lesson?.paymentStatus==='paid') openPaymentDialog([lesson],'correction',quick);
+  if(currentUser?.role==='operator' && lesson?.paymentStatus==='paid') openPaymentDialog([lesson],'refund');
 };
 
 window.closePayModal = function(){
@@ -2809,7 +2807,9 @@ window.closePayModal = function(){
   document.getElementById('pay-modal-backdrop').classList.remove('active');
 };
 
-async function commitPayment(draft, kind, method, reason){
+
+async function commitPayment(draft, method, reason){
+  const {kind} = draft;
   const user = currentUser;
   const eventId = crypto.randomUUID();
   await runTransaction(db, async tx=>{
@@ -2820,16 +2820,13 @@ async function commitPayment(draft, kind, method, reason){
       const live = snap.data();
       const row = draft.rows[i];
       if((live.paymentEventId ?? null)!==row.lastEvent || !Object.is(timestampMs(live.paidAt), row.paidAt)){
-        throw new Error('Wpłata zmieniła się od otwarcia okna. Sprawdź bieżący stan.');
+        throw new Error('Wpłata uległa zmianie. Sprawdź bieżący stan.');
       }
       const isPayment = kind==='payment';
       const cents = isPayment ? priceCents(live) : live.paidAmountCents ?? priceCents(live);
       if(cents!==row.cents || cents===null ||
         (isPayment ? !payable(live, settings) : user.role!=='operator' || live.paymentStatus!=='paid')){
         throw new Error('Rozliczenie lub kwota uległy zmianie. Otwórz okno ponownie.');
-      }
-      if(kind!=='void' && !Object.hasOwn(PAYMENT_METHODS,method)){
-        throw new Error('Wybierz metodę rozliczenia.');
       }
       const change = {
         paymentEventId:eventId,
@@ -2857,27 +2854,31 @@ async function commitPayment(draft, kind, method, reason){
   });
 }
 
-window.confirmPayment = async function(selectedMethod){
+async function savePayment(draft, button, method = null, reason = ''){
   if(!navigator.onLine){ showToast('Rozliczenie wymaga połączenia z internetem'); return; }
-  const draft = paymentDraft;
-  if(!draft || draft.saving) return;
-  const buttons = document.querySelectorAll('#pay-modal-content .payment-submit');
-  const kind = draft.mode==='payment' ? 'payment' : document.getElementById('pay-kind')?.value;
-  const method = draft.quickPayment ? selectedMethod : document.getElementById(kind==='refund' ? 'pay-refund-method' : 'pay-method')?.value;
-  const reason = document.getElementById('pay-reason')?.value.trim() || '';
-  if((kind==='payment' || kind==='refund') && !Object.hasOwn(PAYMENT_METHODS,method)){ showToast('Wybierz metodę rozliczenia'); return; }
-  if(kind!=='payment' && (!['void','refund'].includes(kind) || !reason)){ showToast('Wybierz operację i podaj powód'); return; }
-  draft.saving = true;
-  buttons.forEach(button=>button.disabled = true);
+  const {kind,rows} = draft;
+  if(rows.some(row=>pendingPayments.has(row.id))) return;
+  rows.forEach(row=>pendingPayments.add(row.id));
+  if(button) button.disabled = true;
   try{
-    await commitPayment(draft, kind, method, reason);
+    await commitPayment(draft,method,reason);
     if(paymentDraft===draft) closePayModal();
-    showToast(kind==='payment' ? 'Zapisano pełną wpłatę' : kind==='refund' ? 'Zapisano pełny zwrot' : 'Skorygowano oznaczenie wpłaty');
+    showToast(kind==='payment' ? 'Zapisano pełną wpłatę' : kind==='refund' ? 'Zapisano pełny zwrot' : 'Oznaczono jako nieopłacone');
   }catch(e){ showToast(e.message || 'Błąd zapisu rozliczenia'); }
   finally{
-    draft.saving = false;
-    buttons.forEach(button=>button.disabled = false);
+    rows.forEach(row=>pendingPayments.delete(row.id));
+    if(button) button.disabled = false;
   }
+}
+
+window.confirmPayment = async function(button){
+  const draft = paymentDraft;
+  if(!draft) return;
+  if(draft.kind==='payment'){ await savePayment(draft,button); return; }
+  const method = document.getElementById('pay-refund-method')?.value;
+  const reason = document.getElementById('pay-reason')?.value.trim() || '';
+  if(!Object.hasOwn(PAYMENT_METHODS,method) || !reason){ showToast('Wybierz metodę zwrotu i podaj powód'); return; }
+  await savePayment(draft,button,method,reason);
 };
 
 function renderStudentsPage(main){
