@@ -48,6 +48,11 @@ export const priceCents = lesson => lesson.clientPriceCents ?? moneyCents(lesson
 export const payCents = lesson => lesson.instructorPayCents ?? moneyCents(lesson.instructorPay) ?? 0;
 export const totalCents = (records, field) => records.reduce((sum, record) => sum + (field(record) ?? 0), 0);
 
+export function normalizeInternationalPhone(value) {
+  const compact = String(value ?? '').replace(/[\s().-]/g, '').replace(/^00/, '+');
+  return /^\+[1-9]\d{3,14}$/.test(compact) ? compact : null;
+}
+
 export function isGroupLesson(lesson) {
   return lesson.lessonType === 'group' && (lesson.groupSize ?? 2) > 1;
 }
