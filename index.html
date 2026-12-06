@@ -384,7 +384,9 @@ tbody tr:hover{background:rgba(255,255,255,0.035);}
 .dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex-shrink:0;}
 
 .avatar{width:32px;height:32px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-family:var(--font-display);font-weight:800;font-size:13px;color:#fff;flex-shrink:0;}
-.name-cell{display:flex;align-items:center;gap:10px;}
+.name-cell,td.name-cell > .name-inner{display:flex;align-items:center;gap:10px;}
+td.name-cell{display:table-cell;}
+td.name-cell .name-inner{display:flex;align-items:center;gap:10px;}
 
 .icon-btn{background:transparent;border:1px solid var(--navy-4);color:var(--mist);border-radius:8px;padding:6px 10px;font-size:13px;font-weight:600;transition:background .12s;}
 .icon-btn.danger{color:var(--danger);border-color:rgba(230,57,70,0.4);}
@@ -714,6 +716,7 @@ details.edit-more[open]{padding-bottom:6px;}
       <input type="password" id="login-password" autocomplete="current-password" placeholder="••••••••">
     </div>
     <button class="btn btn-primary btn-block" onclick="doLogin()" id="login-btn">Zaloguj się</button>
+    <label style="display:block;margin-top:12px;font-size:13px;"><input type="checkbox" id="trusted-device" onchange="setTrustedDevice(this.checked)"> Zaufane urządzenie — pamiętaj dane do odczytu offline</label>
     <div class="login-error" id="login-error"></div>
     <div class="app-version" style="text-align:center;margin-top:16px;color:var(--mist-dim);font-size:11px;letter-spacing:0.04em;"></div>
   </div>
@@ -762,7 +765,11 @@ details.edit-more[open]{padding-bottom:6px;}
     <div class="field"><label>Imię i nazwisko</label><input id="im-name" placeholder="Jan Kowalski"></div>
     <div class="field" id="im-email-field"><label>E-mail (login)</label><input id="im-email" type="email" placeholder="jan@przyklad.pl"></div>
     <div class="field" id="im-pass-field"><label>Hasło tymczasowe</label><input id="im-pass" type="text" placeholder="min. 6 znaków"></div>
-    <div class="field"><label>Stawka dla instruktora (zł / zajęcia)</label><input id="im-price" type="number" min="0" step="1" placeholder="60"></div>
+    <div class="field"><label for="im-price">Stawka za zajęcia z 1 uczniem (zł)</label><input id="im-price" type="number" min="0" step="0.01" placeholder="60"></div>
+    <div class="field"><label for="im-group-price">Stawka za całe zajęcia grupowe (zł, od 2 uczniów)</label>
+      <input id="im-group-price" type="number" min="0" step="0.01" placeholder="Jak za 1 ucznia" aria-describedby="im-group-price-help">
+      <small id="im-group-price-help">Puste pole oznacza stawkę podstawową.</small>
+    </div>
 
     <div class="opt-label">Czego uczy</div>
     <div class="choice-row" style="margin-bottom:16px;">
@@ -863,21 +870,26 @@ details.edit-more[open]{padding-bottom:6px;}
 </div>
 
 <script type="module">
+import {
+  schoolDate, shiftDay, schoolInstant, timestampMs, moneyCents, priceCents, payCents, totalCents,
+  durationOf, lessonEnd, unpaid, payable, taught, holdsTime, slotsFor, lunchFor, absenceOverlaps,
+  scheduleIssue, cashForDay, paymentEntries, isGroupLesson, instructorRateCents
+} from './domain.js';
 /* =====================================================================
-   FIREBASE SETUP — patrz SETUP.md dla pełnej instrukcji.
+   FIREBASE SETUP — patrz SETUP.txt dla pełnej instrukcji.
 ===================================================================== */
 import { initializeApp, deleteApp } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-app.js";
 import {
   getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged,
-  createUserWithEmailAndPassword, sendPasswordResetEmail
+  createUserWithEmailAndPassword, sendPasswordResetEmail, deleteUser
 } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-auth.js";
 import {
-  getFirestore, initializeFirestore, persistentLocalCache, persistentMultipleTabManager, runTransaction,
-  doc, getDoc, setDoc, updateDoc, deleteDoc, writeBatch,
+  getFirestore, initializeFirestore, persistentLocalCache, persistentMultipleTabManager, runTransaction, getDocsFromServer, Timestamp,
+  doc, getDoc, setDoc, updateDoc, deleteDoc,
   collection, addDoc, query, where, onSnapshot, serverTimestamp
 } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-firestore.js";
 import {
-  getMessaging, getToken, onMessage, isSupported as isMessagingSupported
+  getMessaging, getToken, deleteToken, onMessage, isSupported as isMessagingSupported
 } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-messaging.js";
 import { getFunctions, httpsCallable } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-functions.js";
 
@@ -892,16 +904,21 @@ const firebaseConfig = {
 
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
-/* Lokalny cache Firestore: aplikacja czyta dane i przyjmuje zmiany także bez zasięgu
-   (zmiany synchronizują się po powrocie sieci). Gdy przeglądarka tego nie obsługuje,
-   wracamy do zwykłej instancji. */
+let trustedDevice = false;
+try{ trustedDevice = localStorage.getItem('szkolka-trusted-device')==='yes'; }catch{}
+document.getElementById('trusted-device').checked = trustedDevice;
+window.setTrustedDevice = function(enabled){
+  try{
+    localStorage.setItem('szkolka-trusted-device',enabled?'yes':'no');
+    location.reload();
+  }catch{ showToast('Przeglądarka blokuje zapis ustawienia'); }
+};
 let db;
 try{
-  db = initializeFirestore(app, {localCache: persistentLocalCache({tabManager: persistentMultipleTabManager()})});
-}catch(e){
-  console.warn('Cache offline Firestore niedostępny:', e);
-  db = getFirestore(app);
-}
+  db = trustedDevice
+    ? initializeFirestore(app, {localCache:persistentLocalCache({tabManager:persistentMultipleTabManager()})})
+    : getFirestore(app);
+}catch{ db = getFirestore(app); }
 
 /* Region wdrożonych funkcji w chmurze. Domyślnie Firebase wdraża je do
    us-central1 — jeśli wdrożysz je do innego regionu (np. europe-central2),
@@ -1106,7 +1123,7 @@ if ('serviceWorker' in navigator) {
              zgłosił nieobecność, nie dostaje powiadomienia
            • wymaga jednorazowej konfiguracji poza aplikacją: klucza VAPID,
              pliku firebase-messaging-sw.js oraz wdrożenia funkcji
-             sendDailyBrief (plan Blaze) — instrukcja w SETUP.md, punkt 5.
+             sendDailyBrief (plan Blaze) — instrukcja w SETUP.txt, punkt 5.
              Na iPhonie działa tylko po dodaniu aplikacji do ekranu głównego
    1.19.0 — dwie kolejności wyboru przy zapisie: w kroku "Godzina zajęć"
            doszedł przełącznik "Najpierw instruktor" / "Najpierw godzina".
@@ -1212,7 +1229,7 @@ if ('serviceWorker' in navigator) {
            • przerysowanie z bazy nie kasuje wpisywanej notatki/ustawień
            • większe cele dotykowe, obsługa klawiatury, zoom niezablokowany
 ===================================================================== */
-const APP_VERSION = '1.28.1';
+const APP_VERSION = '1.29.1';
 document.querySelectorAll('.app-version').forEach(el => el.textContent = 'v' + APP_VERSION);
 
 const LEVELS = [
@@ -1242,14 +1259,23 @@ let currentUser = null;   // {uid, name, role, email, pricePerLesson, canManageA
 let unsubUsers = null, unsubLessons = null, unsubStudents = null;
 let instructors = [];     // all instructor profiles
 let lessons = [];         // all lessons (live)
+const LESSON_DEFAULTS = {status:'planned', lessonType:'individual', groupSize:1, paymentStatus:'unpaid', notes:''};
+function readLesson(snapshot){
+  const data = snapshot.data();
+  return {...LESSON_DEFAULTS, ...data, id:snapshot.id,
+    groupSize:data.groupSize ?? (data.lessonType==='group' ? 2 : 1)};
+}
 let studentNotes = {};    // phone -> {notes, updatedByName, updatedAt}
 let studentSearchQuery = '';
 let absences = [];        // reported instructor unavailability (all-day or partial)
 let unsubAbsences = null;
-let settings = {basePrice:120, instructorRateDefault:60, lessonDuration:55, dayStart:9, dayEnd:16, smsWebhookUrl:'', breakBetweenLessons:5, lunchBreakEnabled:true, lunchBreakStart:'13:00', lunchBreakDuration:30, lunchBreakOverrides:{}, dailyBriefEnabled:true, dailyBriefTime:'18:00', dailyBriefWhen:'evening', paymentGraceMinutes:20, paymentAlertsEnabled:true,
+const DEFAULT_LEGACY_DURATION = 55;
+const defaultSettings = {legacyLessonDuration:DEFAULT_LEGACY_DURATION, basePrice:120, instructorRateDefault:60, lessonDuration:55, dayStart:9, dayEnd:16, smsWebhookUrl:'', breakBetweenLessons:5, lunchBreakEnabled:true, lunchBreakStart:'13:00', lunchBreakDuration:30, lunchBreakOverrides:{}, dailyBriefEnabled:true, dailyBriefTime:'18:00', dailyBriefWhen:'evening', paymentGraceMinutes:20, paymentAlertsEnabled:true,
   smsPushEnabled:true, smsPushTime:'18:00', smsPushDay:'evening',
   smsRuleFirstLesson:true, smsRuleBookedDaysAgo:2, smsRuleReturnAfterDays:7, smsRuleAlways:false,
   smsTemplate:'Przypominamy o zajeciach narciarskich {data} o {godzina}, instruktor: {instruktor}. Szkolka Osmelakowa Dolina.'};
+let settings = {...defaultSettings};
+let unsubSettings = null;
 let weather = null;        // {fetchedAt, hours:{"YYYY-MM-DDTHH": {t, code, wind, precip}}}
 let dayNotes = {};         // "YYYY-MM-DD" -> {entries:[{author, text, at}]}
 let unsubWeather = null, unsubDayNotes = null;
@@ -1282,50 +1308,9 @@ function fromMinutes(min){ return `${pad(Math.floor(min/60))}:${pad(min%60)}`; }
 
 // Resolves the effective lunch break for a given date: a per-weekday
 // override if one is set, otherwise the school-wide default.
-function getLunchBreakForDate(dateIso){
-  const dow = new Date(dateIso+'T00:00:00').getDay();
-  const ov = settings.lunchBreakOverrides && settings.lunchBreakOverrides[dow];
-  const cfg = ov || {enabled:settings.lunchBreakEnabled, start:settings.lunchBreakStart, duration:settings.lunchBreakDuration};
-  if(!cfg.enabled) return null;
-  const start = toMinutes(cfg.start || '13:00');
-  return {start, end: start + (cfg.duration||30)};
-}
-
-// Sequentially lays out lesson start times across the working day. Unlike a
-// fixed grid, when the next lesson would land inside the lunch break, the
-// cursor jumps straight to the break's end — so lessons resume right after
-// the break instead of waiting for the next fixed slot.
-function generateDaySlots(dateIso){
-  const dayStartMin = settings.dayStart*60, dayEndMin = settings.dayEnd*60;
-  const cadence = settings.lessonDuration + (settings.breakBetweenLessons||0);
-  const lunch = getLunchBreakForDate(dateIso);
-  const slots = [];
-  let t = dayStartMin;
-  let guard = 0;
-  while(t + settings.lessonDuration <= dayEndMin && guard++ < 200){
-    if(lunch && t < lunch.end && t + settings.lessonDuration > lunch.start){
-      t = lunch.end;
-      continue;
-    }
-    slots.push(t);
-    t += cadence;
-  }
-  return {slots, lunch};
-}
-/* Osobista przerwa instruktora zaczyna się PO N zajęciach — musi więc być
-   liczona na tej samej siatce godzin co realny grafik dnia (z uwzględnieniem
-   przerw między zajęciami i przerwy obiadowej), a nie przez mnożenie samego
-   czasu trwania zajęć. */
-function personalBreakWindow(instructor, dateIso){
-  if(!instructor || !instructor.breakEnabled) return null;
-  const {slots} = generateDaySlots(dateIso);
-  const after = Math.max(1, instructor.breakAfterLessons||3);
-  if(slots.length <= after) return null;
-  const start = slots[after - 1] + settings.lessonDuration;
-  return {start, end: start + (instructor.breakDuration||15)};
-}
-function todayISO(){const d=new Date();return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;}
-function isoOfMs(ms){const d=new Date(ms);return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;}
+function getLunchBreakForDate(date){ return lunchFor(date, settings); }
+function generateDaySlots(date){ return slotsFor(date, settings); }
+function todayISO(){ return schoolDate(); }
 function showToast(msg){
   const t = document.getElementById('toast');
   t.textContent = msg;
@@ -1334,8 +1319,16 @@ function showToast(msg){
   showToast._t = setTimeout(()=>t.classList.remove('show'), Math.max(2600, String(msg).length*55)); // długie komunikaty błędów dłużej na ekranie
 }
 function levelMeta(n){return LEVELS.find(l=>l.n===n) || LEVELS[0];}
-function fmtMoney(n){return Math.round(n||0).toLocaleString('pl-PL')+' zł';}
+function fmtMoney(n){
+  return (Number(n) || 0).toLocaleString('pl-PL', {minimumFractionDigits: Number.isInteger(n) ? 0 : 2, maximumFractionDigits: 2}) + ' zł';
+}
+function fmtDuration(minutes){
+  const hours = Math.floor(minutes / 60);
+  const remainder = minutes % 60;
+  return hours ? hours + " h" + (remainder ? " " + remainder + " min" : "") : remainder + " min";
+}
 function fmtDatePL(iso){
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return '—';
   const [y,m,d] = iso.split('-');
   return `${d}.${m}.${y}`;
 }
@@ -1367,37 +1360,13 @@ function disciplineLabel(instr){
 function avatarHtml(name){
   return `<span class="avatar" style="background:${avatarColor(name)}">${esc(initials(name))}</span>`;
 }
-function lessonPrice(l){
-  return l.clientPrice||0; // stored as the final total price for the booking
-}
-/* Czas trwania zapisany przy zajęciach — dzięki temu zmiana ustawień
-   (np. z 55 na 90 min) nie przepisuje wstecz historycznych statystyk.
-   Starsze zapisy bez tego pola korzystają z aktualnego ustawienia. */
-function lessonMinutes(l){ return l.durationMinutes || settings.lessonDuration; }
-/* Kolizje liczymy na przedziałach czasu, nie na identycznej godzinie startu —
-   zajęcia o 9:30 nakładają się na te o 9:00–9:55. */
-function overlappingLesson(list, instructorId, time, ignoreId){
-  const start = toMinutes(time), end = start + settings.lessonDuration;
-  return list.find(l=>l.id!==ignoreId && l.instructorId===instructorId && l.status!=='cancelled'
-    && toMinutes(l.time) < end && start < toMinutes(l.time) + lessonMinutes(l));
-}
-
-/* ===== PŁATNOŚCI =====
-   Zajęcia uznajemy za zaległe, gdy się już skończyły, minął czas karencji
-   ustawiony przez operatora (domyślnie 20 min) i wciąż nie ma płatności. */
 const PAYMENT_METHODS = {cash:'Gotówka', transfer:'Przelew', card:'Karta', blik:'BLIK', other:'Inne'};
-
-function lessonEndsAtMs(l){
-  const [h,m] = l.time.split(':').map(Number);
-  const d = new Date(l.date+'T00:00:00');
-  d.setHours(h, m + lessonMinutes(l), 0, 0);
-  return d.getTime();
-}
-function isUnpaid(l){
-  return l.paymentStatus !== 'paid' && l.status !== 'cancelled';
-}
+function lessonPrice(l){ return (priceCents(l) ?? 0) / 100; }
+function lessonMinutes(l){ return durationOf(l, settings); }
+function lessonEndsAtMs(l){ return lessonEnd(l, settings); }
+function isUnpaid(l){ return unpaid(l); }
 function isOverdue(l){
-  if(!isUnpaid(l)) return false;
+  if(!payable(l, settings)) return false;
   const grace = (settings.paymentGraceMinutes ?? 20) * 60000;
   return Date.now() > lessonEndsAtMs(l) + grace;
 }
@@ -1414,16 +1383,16 @@ function fmtOverdue(mins){
 /* Zestawienie długów pogrupowane po kursancie */
 function outstandingByStudent(){
   const map = new Map();
-  lessons.filter(isUnpaid).forEach(l=>{
+  lessons.filter(l=>payable(l, settings)).forEach(l=>{
     const k = studentKey(l.studentName, l.studentPhone);
     if(!map.has(k)) map.set(k, {key:k, name:l.studentName, phone:l.studentPhone, lessons:[], total:0, oldestMs:Infinity, overdueCount:0});
     const s = map.get(k);
     s.lessons.push(l);
-    s.total += lessonPrice(l);
+    s.total += priceCents(l);
     s.oldestMs = Math.min(s.oldestMs, lessonEndsAtMs(l));
     if(isOverdue(l)) s.overdueCount++;
   });
-  return [...map.values()].sort((a,b)=>a.oldestMs-b.oldestMs); // najstarsze długi na górze
+  return [...map.values()].map(s=>({...s,total:s.total/100})).sort((a,b)=>a.oldestMs-b.oldestMs);
 }
 function overdueLessons(){ return lessons.filter(isOverdue); }
 
@@ -1451,7 +1420,7 @@ function smsDecision(l){
   if(settings.smsRuleAlways)    return {send:true,  reason:'wysyłka do wszystkich'};
 
   const key = studentKey(l.studentName, l.studentPhone);
-  const previous = lessons.filter(x=>studentKey(x.studentName,x.studentPhone)===key
+  const previous = lessons.filter(x=>!x.archivedAt && studentKey(x.studentName,x.studentPhone)===key
     && x.id!==l.id && x.date < l.date && x.status!=='cancelled');
 
   if(settings.smsRuleFirstLesson && previous.length===0)
@@ -1486,10 +1455,10 @@ function smsHref(l){
 /* Zajęcia z danego dnia, które wg reguł mają dostać SMS */
 function smsQueueFor(dateIso){
   return lessons
-    .filter(l=>l.date===dateIso && l.status!=='cancelled' && smsDecision(l).send)
+    .filter(l=>l.date===dateIso && holdsTime(l) && smsDecision(l).send)
     .sort((a,b)=>a.time.localeCompare(b.time));
 }
-function sumHours(list){ return list.reduce((s,l)=>s+lessonMinutes(l),0)/60; }
+function totalMinutes(list){ return list.reduce((s,l)=>s+lessonMinutes(l),0); }
 function statusBadge(status){
   const map = {
     planned:  {c:'#4A90D9', label:'Zaplanowane'},
@@ -1549,6 +1518,7 @@ window.doLogin = async function(){
 };
 
 window.doLogout = async function(){
+  if(pushToken) await disableDevicePush().catch(()=>deleteToken(messaging).catch(()=>{}));
   await signOut(auth);
 };
 
@@ -1563,6 +1533,17 @@ onAuthStateChanged(auth, async (user)=>{
     if(unsubAbsences) unsubAbsences();
     if(unsubWeather) unsubWeather();
     if(unsubDayNotes) unsubDayNotes();
+    if(unsubSettings) unsubSettings();
+    if(unsubPush){ unsubPush(); unsubPush=null; }
+    pushToken=null;
+    lessons=[]; instructors=[]; absences=[]; studentNotes={}; dayNotes={}; settings={...defaultSettings};
+    document.getElementById('main-content').replaceChildren();
+    closeWizard();
+    for(const id of MODAL_IDS) document.getElementById(id)?.classList.remove('active');
+    for(const id of ['lesson-edit-modal-content','pay-modal-content','student-modal-content','absence-modal-content']){
+      document.getElementById(id)?.replaceChildren();
+    }
+    paymentDraft=null; studentDetailOpen=null; editingLessonId=null; wData=null;
     return;
   }
   let snap;
@@ -1573,6 +1554,7 @@ onAuthStateChanged(auth, async (user)=>{
     return;
   }
   if(!snap.exists()) return; // handled in doLogin flow
+  if(auth.currentUser?.uid!==user.uid) return;
   const profile = snap.data();
   currentUser = {uid:user.uid, ...profile};
   document.getElementById('login-screen').style.display = 'none';
@@ -1580,6 +1562,9 @@ onAuthStateChanged(auth, async (user)=>{
   document.querySelectorAll('.user-name-display').forEach(el=>el.textContent = currentUser.name || currentUser.email);
   document.querySelectorAll('.user-role-display').forEach(el=>el.textContent = currentUser.role==='operator' ? 'Operator' : 'Instruktor');
   await loadSettings();
+  if(auth.currentUser?.uid!==user.uid) return;
+  if(unsubSettings) unsubSettings();
+  unsubSettings = onSnapshot(doc(db,'settings','general'), s=>{ settings={...defaultSettings,...s.data()}; safeRerender(); });
   subscribeInstructors();
   subscribeLessons();
   subscribeStudents();
@@ -1611,12 +1596,13 @@ async function loadSettings(){
   }
 }
 window.saveSettings = async function(){
-  const basePrice = Number(document.getElementById('set-baseprice').value)||0;
+  const baseCents = moneyCents(document.getElementById('set-baseprice').value);
+  const basePrice = baseCents / 100;
   const lessonDuration = Number(document.getElementById('set-duration').value)||55;
-  const dayStart = Number(document.getElementById('set-daystart').value)||9;
-  const dayEnd = Number(document.getElementById('set-dayend').value)||16;
-  const smsWebhookUrl = document.getElementById('set-smsurl').value.trim();
-  const instructorRateDefault = Number(document.getElementById('set-instr-default').value)||0;
+  const dayStart = Number(document.getElementById('set-daystart').value);
+  const dayEnd = Number(document.getElementById('set-dayend').value);
+  const rateCents = moneyCents(document.getElementById('set-instr-default').value);
+  const instructorRateDefault = rateCents / 100;
   const breakBetweenLessons = Math.max(0, Number(document.getElementById('set-break-between').value)||0);
   const lunchBreakEnabled = document.getElementById('set-lunch-enabled').classList.contains('on');
   const lunchBreakStart = document.getElementById('set-lunch-start').value || '13:00';
@@ -1631,6 +1617,8 @@ window.saveSettings = async function(){
   const smsTemplate = document.getElementById('set-sms-template').value.trim();
   const paymentGraceMinutes = Math.max(0, Number(document.getElementById('set-pay-grace').value)||0);
   const paymentAlertsEnabled = document.getElementById('set-pay-alerts').classList.contains('on');
+  const vapidPublicKey = document.getElementById('set-vapid-key').value.trim();
+  if(vapidPublicKey && !/^[A-Za-z0-9_-]{80,100}$/.test(vapidPublicKey)){ showToast('Sprawdź publiczny klucz Web Push'); return; }
   const dailyBriefEnabled = document.getElementById('set-brief-enabled').classList.contains('on');
   const dailyBriefTime = document.getElementById('set-brief-time').value || '18:00';
   const dailyBriefWhen = document.getElementById('set-brief-when').value || 'evening';
@@ -1645,14 +1633,23 @@ window.saveSettings = async function(){
       };
     }
   }
-  settings = {...settings, basePrice, lessonDuration, dayStart, dayEnd, smsWebhookUrl, instructorRateDefault,
+  if(baseCents===null || rateCents===null){ showToast('Podaj poprawną cenę i stawkę'); return; }
+  if(!Number.isInteger(lessonDuration) || lessonDuration<10 || lessonDuration>240 ||
+    !Number.isInteger(dayStart) || !Number.isInteger(dayEnd) || dayStart<0 || dayEnd>24 ||
+    dayStart*60+lessonDuration>dayEnd*60 || !Number.isInteger(breakBetweenLessons) || breakBetweenLessons>120){
+    showToast('Sprawdź godziny pracy, długość zajęć i odstęp'); return;
+  }
+  const next = {...settings, basePrice, lessonDuration, dayStart, dayEnd, instructorRateDefault,
     breakBetweenLessons, lunchBreakEnabled, lunchBreakStart, lunchBreakDuration, lunchBreakOverrides,
-    dailyBriefEnabled, dailyBriefTime, dailyBriefWhen, paymentGraceMinutes, paymentAlertsEnabled,
+    vapidPublicKey, dailyBriefEnabled, dailyBriefTime, dailyBriefWhen, paymentGraceMinutes, paymentAlertsEnabled,
     smsPushEnabled, smsPushTime, smsPushDay, smsRuleAlways, smsRuleFirstLesson,
     smsRuleBookedDaysAgo, smsRuleReturnAfterDays, smsTemplate};
-  await setDoc(doc(db,'settings','general'), settings, {merge:true});
-  showToast('Ustawienia zapisane');
-  renderPage();
+  try{
+    await setDoc(doc(db,'settings','general'), next);
+    settings = next;
+    showToast('Ustawienia zapisane');
+    renderPage();
+  }catch(e){ showToast('Błąd zapisu ustawień'); }
 };
 
 /* ============ LIVE DATA ============ */
@@ -1706,6 +1703,15 @@ document.addEventListener('focusout', ()=>{
 });
 function subscribeInstructors(){
   if(unsubUsers) unsubUsers();
+  if(currentUser.role==='instructor' && !readsSharedSchedule()){
+    const uid = currentUser.uid;
+    unsubUsers = onSnapshot(doc(db,'users',uid), s=>{
+      instructors = s.exists() ? [{...s.data(),uid}] : [];
+      if(s.exists() && currentUser?.uid===uid) Object.assign(currentUser,s.data());
+      safeRerender();
+    }, ()=>showToast('Błąd połączenia z bazą (instruktorzy)'));
+    return;
+  }
   unsubUsers = onSnapshot(query(collection(db,'users'), where('role','==','instructor')), (qs)=>{
     instructors = [];
     qs.forEach(d=>instructors.push({uid:d.id, ...d.data()}));
@@ -1715,9 +1721,9 @@ function subscribeInstructors(){
 }
 function subscribeLessons(){
   if(unsubLessons) unsubLessons();
-  unsubLessons = onSnapshot(collection(db,'lessons'), (qs)=>{
+  unsubLessons = onSnapshot(scheduleQuery('lessons'), (qs)=>{
     lessons = [];
-    qs.forEach(d=>lessons.push({id:d.id, status:'planned', lessonType:'individual', groupSize:1, paymentStatus:'unpaid', notes:'', ...d.data()}));
+    qs.forEach(d=>lessons.push(readLesson(d)));
     lessons.sort((a,b)=> (a.date+a.time).localeCompare(b.date+b.time));
     safeRerender();
   }, (err)=>showToast('Błąd połączenia z bazą (zajęcia)'));
@@ -1733,7 +1739,7 @@ function subscribeStudents(){
 }
 function subscribeAbsences(){
   if(unsubAbsences) unsubAbsences();
-  unsubAbsences = onSnapshot(collection(db,'absences'), (qs)=>{
+  unsubAbsences = onSnapshot(scheduleQuery('absences'), (qs)=>{
     absences = [];
     qs.forEach(d=>absences.push({id:d.id, ...d.data()}));
     absences.sort((a,b)=>a.date.localeCompare(b.date));
@@ -1765,7 +1771,8 @@ function subscribeAbsences(){
    Na iPhonie powiadomienia działają tylko, gdy aplikacja jest dodana do
    ekranu głównego (wymóg Apple). Na Androidzie działają normalnie.
 ===================================================================== */
-const VAPID_PUBLIC_KEY = 'WKLEJ_TUTAJ_KLUCZ_VAPID';
+let pushToken = null;
+let unsubPush = null;
 
 let messaging = null;
 let pushState = 'unknown'; // unknown | unsupported | granted | denied | default | error
@@ -1781,7 +1788,8 @@ async function initPush(){
     if(pushState === 'granted') await registerPushToken();
 
     // powiadomienie przychodzące, gdy aplikacja jest otwarta
-    onMessage(messaging, (payload)=>{
+    if(unsubPush) unsubPush();
+    unsubPush = onMessage(messaging, (payload)=>{
       const n = payload?.notification;
       if(n) showToast(`${n.title || 'Powiadomienie'} — ${n.body || ''}`);
     });
@@ -1795,30 +1803,45 @@ async function initPush(){
    dzielić jednego scope — wcześniej getRegistration('./') zwracał sw.js (cache),
    który nie obsługuje zdarzeń push, więc powiadomienia nie wyświetlały się
    przy zamkniętej aplikacji. */
-const PUSH_SCOPE = './firebase-cloud-messaging-push-scope';
+const PUSH_SCOPE = './firebase-cloud-messaging-push-scope/';
 async function getPushRegistration(){
-  return (await navigator.serviceWorker.getRegistration(PUSH_SCOPE))
-    || await navigator.serviceWorker.register('./firebase-messaging-sw.js', {scope: PUSH_SCOPE});
+  const scope = new URL(PUSH_SCOPE,location.href).href;
+  const prior = await navigator.serviceWorker.getRegistration(scope);
+  return prior?.scope===scope ? prior : navigator.serviceWorker.register('./firebase-messaging-sw.js',{scope});
 }
 
 async function registerPushToken(){
-  if(!messaging) return null;
-  if(!VAPID_PUBLIC_KEY || VAPID_PUBLIC_KEY.startsWith('WKLEJ')){
-    console.warn('Brak klucza VAPID — powiadomienia push nie zadziałają.');
-    return null;
-  }
-  const reg = await getPushRegistration();
-  const token = await getToken(messaging, {vapidKey: VAPID_PUBLIC_KEY, serviceWorkerRegistration: reg});
-  if(!token) return null;
-  // token zapisujemy przy użytkowniku — funkcja w chmurze wysyła na te tokeny.
-  // Jedna osoba może mieć kilka urządzeń, więc trzymamy listę.
-  const existing = Array.isArray(currentUser.fcmTokens) ? currentUser.fcmTokens : [];
-  if(!existing.includes(token)){
-    const tokens = [...existing, token].slice(-5); // maks. 5 ostatnich urządzeń
-    await updateDoc(doc(db,'users',currentUser.uid), {fcmTokens: tokens});
-    currentUser.fcmTokens = tokens;
-  }
+  const user = currentUser;
+  if(!messaging || !user || !settings.vapidPublicKey) return null;
+  const registration = await getPushRegistration();
+  const token = await getToken(messaging,{vapidKey:settings.vapidPublicKey,serviceWorkerRegistration:registration});
+  if(!token || currentUser?.uid!==user.uid) return null;
+  const ref = doc(db,'users',user.uid);
+  const tokens = await runTransaction(db,async tx=>{
+    const snapshot = await tx.get(ref);
+    const current = snapshot.data()?.fcmTokens || [];
+    const next = [...current.filter(t=>t!==token),token].slice(-5);
+    if(current.join('|')!==next.join('|')) tx.update(ref,{fcmTokens:next});
+    return next;
+  });
+  user.fcmTokens = tokens;
+  pushToken = token;
   return token;
+}
+
+async function disableDevicePush(){
+  const user = currentUser;
+  const token = pushToken;
+  if(!user || !token) return;
+  const ref = doc(db,'users',user.uid);
+  user.fcmTokens = await runTransaction(db,async tx=>{
+    const snapshot = await tx.get(ref);
+    const next = (snapshot.data()?.fcmTokens || []).filter(t=>t!==token);
+    tx.update(ref,{fcmTokens:next});
+    return next;
+  });
+  await deleteToken(messaging);
+  pushToken = null;
 }
 
 window.enablePush = async function(){
@@ -1838,7 +1861,7 @@ window.enablePush = async function(){
     }
     if(!messaging) messaging = getMessaging(app);
     const token = await registerPushToken();
-    showToast(token ? 'Powiadomienia włączone na tym urządzeniu' : 'Brak klucza VAPID — patrz SETUP.md');
+    showToast(token ? 'Powiadomienia włączone na tym urządzeniu' : 'Brak klucza VAPID — patrz SETUP.txt');
     renderPage();
   }catch(e){
     showToast('Nie udało się włączyć powiadomień: '+(e.message||''));
@@ -1847,22 +1870,14 @@ window.enablePush = async function(){
 
 window.disablePushOnThisDevice = async function(){
   try{
-    if(!messaging) return;
-    const reg = await getPushRegistration();
-    const token = await getToken(messaging, {vapidKey: VAPID_PUBLIC_KEY, serviceWorkerRegistration: reg}).catch(()=>null);
-    const tokens = (currentUser.fcmTokens||[]).filter(t=>t!==token);
-    await updateDoc(doc(db,'users',currentUser.uid), {fcmTokens: tokens});
-    currentUser.fcmTokens = tokens;
-    showToast('Wyłączono powiadomienia na tym urządzeniu');
+    await disableDevicePush();
+    showToast('Powiadomienia na tym urządzeniu wyłączone');
     renderPage();
-  }catch(e){
-    showToast('Nie udało się wyłączyć powiadomień');
-  }
+  }catch(e){ showToast('Nie udało się wyłączyć powiadomień: '+(e.message||'')); }
 };
 
-/* Karta ustawień powiadomień — widoczna dla operatora i instruktorów */
 function renderPushCard(){
-  const enabledHere = pushState==='granted' && (currentUser.fcmTokens||[]).length>0;
+  const enabledHere = pushState==='granted' && Boolean(pushToken);
   let status, action;
   if(pushState==='unsupported'){
     status = '<span class="badge" style="background:#8FA4B822;color:#8FA4B8;">Niedostępne w tej przeglądarce</span>';
@@ -2014,9 +2029,12 @@ window.addDayNote = async function(dateIso){
     authorId: currentUser.uid,
     at: Date.now()
   };
-  const existing = dayNotes[dateIso]?.entries || [];
   try{
-    await setDoc(doc(db,'dayNotes',dateIso), {entries:[...existing, entry]}, {merge:true});
+    const ref = doc(db,'dayNotes',dateIso);
+    await runTransaction(db,async tx=>{
+      const snap = await tx.get(ref);
+      tx.set(ref,{entries:[...(snap.data()?.entries || []),entry]},{merge:true});
+    });
     input.value = '';
     showToast('Notatka dodana');
   }catch(e){
@@ -2034,7 +2052,12 @@ window.deleteDayNote = async function(dateIso, noteId){
   }
   if(!confirm('Usunąć tę notatkę?')) return;
   try{
-    await setDoc(doc(db,'dayNotes',dateIso), {entries: existing.filter(n=>n.id!==noteId)}, {merge:true});
+    const ref = doc(db,'dayNotes',dateIso);
+    await runTransaction(db,async tx=>{
+      const snap = await tx.get(ref);
+      const entries = snap.data()?.entries || [];
+      tx.set(ref,{entries:entries.filter(n=>n.id!==noteId)},{merge:true});
+    });
     showToast('Notatka usunięta');
   }catch(e){
     showToast('Błąd usuwania notatki');
@@ -2070,13 +2093,6 @@ function absencesFor(instructorId, dateIso){
 function isAllDayAbsent(instructorId, dateIso){
   return absencesFor(instructorId, dateIso).some(a=>a.allDay);
 }
-function absenceBlocksMinutes(instructorId, dateIso, minutes){
-  return absencesFor(instructorId, dateIso).some(a=>{
-    if(a.allDay) return true;
-    return minutes >= toMinutes(a.startTime) && minutes < toMinutes(a.endTime);
-  });
-}
-
 /* --- Absence modal: available both to operators (about any instructor)
    and to instructors (about themselves) --- */
 let absenceModalInstructor = null;
@@ -2128,35 +2144,54 @@ window.addAbsence = async function(){
   if(!date){ showToast('Wybierz datę'); return; }
   if(!allDay && (!startTime || !endTime || startTime>=endTime)){ showToast('Podaj poprawny zakres godzin'); return; }
 
-  const conflicts = lessons.filter(l =>
-    l.instructorId===absenceModalInstructor.uid && l.date===date && l.status!=='cancelled' &&
-    (allDay || (toMinutes(l.time) < toMinutes(endTime) && toMinutes(l.time)+lessonMinutes(l) > toMinutes(startTime)))
-  );
-  if(conflicts.length>0){
-    const ok = confirm(`Uwaga: ${conflicts.length} już zapisanych zajęć koliduje z tą nieobecnością (godz. ${conflicts.map(c=>c.time).join(', ')}). Nieobecność zostanie zapisana, ale te zajęcia trzeba będzie ręcznie przełożyć lub odwołać w zakładce Zapisy. Kontynuować?`);
-    if(!ok) return;
-  }
+  const person = absenceModalInstructor;
+  const record = {
+    instructorId:person.uid, instructorName:person.name, date, allDay,
+    startTime:allDay ? null : startTime, endTime:allDay ? null : endTime,
+    reason, createdBy:currentUser.uid, createdAt:serverTimestamp()
+  };
+  const ref = doc(collection(db,'absences'));
+  const findConflicts = (items, config) => items.filter(l=>holdsTime(l) &&
+    absenceOverlaps(record,l.date,l.instructorId,toMinutes(l.time),toMinutes(l.time)+durationOf(l,config)));
+  const conflicts = findConflicts(lessons,settings);
+  if(conflicts.length && !confirm('Nieobecność koliduje z zajęciami o ' + conflicts.map(l=>l.time).join(', ') +
+     '. Po zapisaniu przełóż lub odwołaj wskazane zajęcia. Kontynuować?')) return;
+  const accepted = new Set(conflicts.map(l=>l.id));
   try{
-    await addDoc(collection(db,'absences'), {
-      instructorId: absenceModalInstructor.uid,
-      instructorName: absenceModalInstructor.name,
-      date, allDay,
-      startTime: allDay ? null : startTime,
-      endTime: allDay ? null : endTime,
-      reason, createdBy: currentUser.uid, createdAt: serverTimestamp()
+    await runTransaction(db,async tx=>{
+      const state = await loadDay(tx,date,person.uid);
+      if(findConflicts(state.lessons,state.config).some(l=>!accepted.has(l.id))){
+        throw new Error('Grafik się zmienił. Sprawdź najnowsze kolizje i spróbuj ponownie.');
+      }
+      touchDay(tx,state,date,person.uid);
+      tx.set(ref,record);
     });
     showToast('Nieobecność zgłoszona');
     renderAbsenceModalContent();
-  }catch(e){
-    showToast('Błąd zapisu — sprawdź reguły Firestore dla kolekcji "absences"');
-  }
+  }catch(e){ showToast(e.message || 'Błąd zapisu nieobecności'); }
 };
+
+async function removeAbsenceRecord(id){
+  await runTransaction(db,async tx=>{
+    const ref = doc(db,'absences',id);
+    const snap = await tx.get(ref);
+    if(!snap.exists()) return;
+    const {date,instructorId} = snap.data();
+    const state = await loadDay(tx,date,instructorId,false);
+    touchDay(tx,state,date,instructorId);
+    tx.delete(ref);
+  });
+}
+
 window.deleteAbsence = async function(id){
   if(!confirm('Usunąć zgłoszoną nieobecność?')) return;
-  await deleteDoc(doc(db,'absences',id));
-  showToast('Nieobecność usunięta');
-  renderAbsenceModalContent();
+  try{
+    await removeAbsenceRecord(id);
+    showToast('Nieobecność usunięta');
+    renderAbsenceModalContent();
+  }catch(e){ showToast(e.message || 'Błąd usuwania nieobecności'); }
 };
+
 
 /* ============ NAV ============ */
 function renderNav(){
@@ -2202,6 +2237,7 @@ function renderPage(){
   if(!currentUser) return;
   renderNav();
   const main = document.getElementById('main-content');
+  if(currentUser.role!=='operator' && ['platnosci','instruktorzy','statystyki','przypomnienia','ustawienia'].includes(currentPage)) currentPage='mojgrafik';
   if(currentPage==='mojgrafik') return renderDayViewPage(main, currentUser.uid);
   if(currentPage==='grafik'){
     // instruktor bez dostępu do wspólnego grafiku widzi swój
@@ -2228,26 +2264,23 @@ function renderPage(){
 }
 
 /* ============ CALENDAR / ZAPISY PAGE ============ */
-let calMonth = new Date().getMonth(), calYear = new Date().getFullYear(), calSelectedDate = todayISO();
+let calSelectedDate = todayISO(), calYear = Number(calSelectedDate.slice(0,4)), calMonth = Number(calSelectedDate.slice(5,7))-1;
 
 /* ============ FULL-SCREEN DAY VIEW ============
    Cały ekran na rozpiskę dnia — bez kalendarza zabierającego połowę miejsca.
    Nawigacja: strzałki dzień w tył/przód, "Dziś" i skok do dowolnej daty. */
-function shiftDate(iso, days){
-  const d = new Date(iso+'T12:00:00'); // południe — odporne na zmianę czasu
-  d.setDate(d.getDate()+days);
-  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
-}
+function shiftDate(iso, days){ return shiftDay(iso, days); }
+
 function renderDayViewPage(main, onlyInstructorId){
   const isPrivate = !!onlyInstructorId;
-  const dayLessons = lessons.filter(l=>l.date===calSelectedDate && l.status!=='cancelled'
+  const dayLessons = lessons.filter(l=>l.date===calSelectedDate && holdsTime(l)
     && (!isPrivate || l.instructorId===onlyInstructorId));
   const dayAbsences = absences.filter(a=>a.date===calSelectedDate
     && (!isPrivate || a.instructorId===onlyInstructorId));
   const dow = new Date(calSelectedDate+'T12:00:00').getDay();
   const isToday = calSelectedDate===todayISO();
-  const revenue = dayLessons.reduce((s,l)=>s+lessonPrice(l),0);
-  const unpaidCount = dayLessons.filter(l=>l.paymentStatus!=='paid').length;
+  const revenue = totalCents(dayLessons, priceCents) / 100;
+  const unpaidCount = dayLessons.filter(l=>payable(l, settings)).length;
 
   main.innerHTML = `
     <div class="page-head">
@@ -2273,10 +2306,10 @@ function renderDayViewPage(main, onlyInstructorId){
 
       <div class="stats-grid" style="margin:14px 0 4px;">
         <div class="stat c-lv2"><div class="num">${dayLessons.length}</div><div class="lbl">Zajęć tego dnia</div></div>
-        <div class="stat c-lv1"><div class="num">${sumHours(dayLessons).toFixed(1)}h</div><div class="lbl">Godzin łącznie</div></div>
+        <div class="stat c-lv1"><div class="num">${fmtDuration(totalMinutes(dayLessons))}</div><div class="lbl">Godzin łącznie</div></div>
         ${isPrivate
-          ? `<div class="stat c-lv5"><div class="num">${fmtMoney(dayLessons.reduce((s,l)=>s+(l.instructorPay||0),0))}</div><div class="lbl">Mój zarobek</div></div>`
-          : `<div class="stat c-lv5"><div class="num">${fmtMoney(revenue)}</div><div class="lbl">Przychód dnia</div></div>`}
+          ? `<div class="stat c-lv5"><div class="num">${fmtMoney(totalCents(dayLessons.filter(l=>taught(l, settings)), payCents)/100)}</div><div class="lbl">Naliczona wypłata</div></div>`
+          : `<div class="stat c-lv5"><div class="num">${fmtMoney(revenue)}</div><div class="lbl">Wartość zajęć dnia</div></div>`}
         <div class="stat ${unpaidCount>0?'c-danger':''}"><div class="num">${unpaidCount}</div><div class="lbl">Do zapłaty</div></div>
       </div>
       ${renderDayWeatherStrip(calSelectedDate)}
@@ -2369,7 +2402,7 @@ function renderDayScheduleGrid(dateIso, onlyInstructorId){
   if(gridInstructors.length===0){
     return `<div class="empty-state"><b>Brak instruktorów</b>Dodaj instruktorów w zakładce Instruktorzy, żeby zobaczyć grafik dnia.</div>`;
   }
-  const dayLessons = lessons.filter(l=>l.date===dateIso && l.status!=='cancelled'
+  const dayLessons = lessons.filter(l=>l.date===dateIso && holdsTime(l)
     && (!onlyInstructorId || l.instructorId===onlyInstructorId));
   const {slots, lunch} = generateDaySlots(dateIso);
 
@@ -2396,37 +2429,33 @@ function renderDayScheduleGrid(dateIso, onlyInstructorId){
     const time = fromMinutes(t);
     html += `<tr><td class="time-cell"><b>${time}</b>${weatherIconHtml(dateIso, time)}${row.extra?'<div style="font-size:10.5px;color:var(--warn);">poza siatką</div>':''}</td>`;
     gridInstructors.forEach(ins=>{
-      const lesson = dayLessons.find(l=>l.time===time && l.instructorId===ins.uid);
-      if(lesson){
+      const cellLessons = dayLessons.filter(l=>l.time===time && l.instructorId===ins.uid);
+      if(cellLessons.length){
+        html += "<td>";
+        for(const lesson of cellLessons){
         const lv = levelMeta(lesson.level);
         const canManage = currentUser.role==='operator' || currentUser.canManageAll || lesson.instructorId===currentUser.uid;
         // w prywatnym grafiku instruktora od razu widać opis ucznia — bez otwierania historii
         const studentDesc = onlyInstructorId
           ? (studentNotes[studentDocId(studentKey(lesson.studentName, lesson.studentPhone))]?.notes || '').trim()
           : '';
-        html += `<td>
+        html += `
           <div class="lesson-cell">
             <span ${canManage?`class="lesson-name" onclick="openLessonEdit('${escAttr(lesson.id)}')" title="${esc(lesson.studentName)} — zmień termin lub godzinę"`:''}><span class="dot" style="background:${cssColor(lv.key)}"></span> <b style="font-size:13px;">${esc(lesson.studentName)}</b>${lesson.lessonType==='group'?` 👥${lesson.groupSize||2}`:''}${
   smsDecision(lesson).send ? `<span title="${lesson.reminderSent?'SMS wysłany':'Dostanie SMS: '+esc(smsDecision(lesson).reason)}" style="margin-left:4px;font-size:11px;">${lesson.reminderSent?'✅':'📩'}</span>` : ''}</span>
-            <span class="cell-actions">${canManage ? `<button class="edit-btn" onclick="openLessonEdit('${escAttr(lesson.id)}')" title="Zmień termin lub godzinę" aria-label="Zmień termin lub godzinę">✎</button>` : ''}${canManage ? `<button class="pay-toggle ${lesson.paymentStatus==='paid'?'paid':''} ${isOverdue(lesson)?'overdue':''}" onclick="toggleLessonPayment('${escAttr(lesson.id)}')" title="${lesson.paymentStatus==='paid'?`Zapłacono${lesson.paymentMethod?' ('+(PAYMENT_METHODS[lesson.paymentMethod]||'')+')':''} — dotknij, aby cofnąć`:isOverdue(lesson)?`Zaległość od ${fmtOverdue(overdueMinutes(lesson))} — dotknij, aby rozliczyć`:'Do zapłaty — dotknij, aby oznaczyć jako zapłacone'}">${lesson.paymentStatus==='paid'?'✓':'zł'}</button>` : paymentBadge(lesson.paymentStatus)}</span>
+            <span class="cell-actions">${canManage ? `<button class="edit-btn" onclick="openLessonEdit('${escAttr(lesson.id)}')" aria-label="Edytuj zajęcia">✎</button>` : ''}${paymentControl(lesson, canManage)}</span>
           </div>
           ${studentDesc ? `<div class="lesson-desc" title="Opis ucznia">📝 ${esc(studentDesc)}</div>` : ''}
-        </td>`;
-      }else{
-        const absentAll = isAllDayAbsent(ins.uid, dateIso);
-        const inAbsencePartial = !absentAll && absenceBlocksMinutes(ins.uid, dateIso, t);
-        let inPersonalBreak = false;
-        const pb = personalBreakWindow(ins, dateIso);
-        if(pb) inPersonalBreak = t < pb.end && t + settings.lessonDuration > pb.start;
-        if(absentAll || inAbsencePartial) html += `<td style="text-align:center;color:var(--mist-dim);">🚫</td>`;
-        else if(inPersonalBreak) html += `<td style="text-align:center;color:var(--mist-dim);">☕</td>`;
-        else{
-          // dotknięcie wolnej komórki zaczyna zapis z wypełnionym dniem, godziną i instruktorem
-          const canBook = dateIso >= todayISO() && (currentUser.role==='operator' || currentUser.canManageAll || ins.uid===currentUser.uid);
-          html += canBook
-            ? `<td class="empty-slot" style="text-align:center;color:var(--navy-4);" title="Zapisz kursanta na ${time}" aria-label="Wolne ${time} — zapisz kursanta" onclick="openWizardAt('${dateIso}','${time}','${escAttr(ins.uid)}','${escAttr(ins.name)}')">—</td>`
-            : `<td style="text-align:center;color:var(--navy-4);">—</td>`;
+        `;
         }
+        html += "</td>";
+      }else{
+        const issue = scheduleIssue({date:dateIso,time,instructorId:ins.uid,durationMinutes:settings.lessonDuration},
+          dayLessons, absences, settings, ins);
+        const canBook = !issue && (currentUser.role==='operator' || currentUser.canManageAll || ins.uid===currentUser.uid);
+        html += canBook
+          ? `<td class="empty-slot" title="Zapisz kursanta na ${time}" aria-label="Wolne ${time} — zapisz kursanta" onclick="openWizardAt('${dateIso}','${time}','${escAttr(ins.uid)}','${escAttr(ins.name)}')">—</td>`
+          : `<td style="text-align:center;color:var(--mist-dim);" title="${esc(issue || '')}">${issue === 'nieobecność' ? '🚫' : issue?.startsWith('przerwa') ? '☕' : '—'}</td>`;
       }
     });
     html += `</tr>`;
@@ -2441,7 +2470,7 @@ function renderMiniCal(){
   const first = new Date(calYear, calMonth, 1);
   const startDow = first.getDay();
   const daysInMonth = new Date(calYear, calMonth+1, 0).getDate();
-  const lessonDates = new Set(lessons.map(l=>l.date));
+  const lessonDates = new Set(lessons.filter(holdsTime).map(l=>l.date));
   let html = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
     <button class="icon-btn" onclick="calNav(-1)">‹</button>
     <button class="icon-btn" onclick="calNav(1)">›</button>
@@ -2465,34 +2494,50 @@ window.calNav = function(dir){
 };
 window.selectCalDate = function(iso){ calSelectedDate = iso; renderCalendarPage(document.getElementById('main-content')); };
 
+function paymentControl(l, canManage){
+  if(l.paymentStatus==='refunded') return '<span class="badge">Zwrócono w całości</span>';
+  if(l.paymentStatus==='paid'){
+    const method = PAYMENT_METHODS[l.paymentMethod];
+    return paymentBadge('paid') + (method ? ' <span>' + method + '</span>' : '') +
+      (currentUser.role==='operator'
+        ? ` <button class="icon-btn" onclick="openPaymentCorrection('${escAttr(l.id)}')">Korekta / zwrot</button>` : '');
+  }
+  if(l.status==='cancelled' || l.status==='noshow') return '<span class="badge">Bez należności</span>';
+  if(priceCents(l)===0) return '<span class="badge">Bezpłatne</span>';
+  if(canManage && payable(l, settings)){
+    return `<button class="pay-toggle ${isOverdue(l)?'overdue':''}" onclick="openPayModal('${escAttr(l.id)}')" aria-label="Rozlicz pełną kwotę">zł</button>`;
+  }
+  if(canManage && l.status==='planned' && lessonEndsAtMs(l)<=Date.now()){
+    return `<button class="icon-btn" onclick="markLessonCompleted('${escAttr(l.id)}')">Potwierdź odbycie</button>`;
+  }
+  return `<span class="badge">${payable(l, settings) ? 'Do zapłaty' : l.status==='planned' && lessonEndsAtMs(l)<=Date.now() ? 'Do potwierdzenia' : 'Po zajęciach'}</span>`;
+}
+
+window.markLessonCompleted = async function(id){
+  const lesson = lessons.find(l=>l.id===id);
+  if(!lesson || lesson.status!=='planned' || !confirm('Oznaczyć zajęcia jako odbyte?')) return;
+  await window.onLessonStatusChange({value:'completed'},id);
+};
+
 window.deleteLesson = async function(id){
-  if(!confirm('Usunąć te zajęcia na stałe?')) return;
-  await deleteDoc(doc(db,'lessons',id));
-  showToast('Zajęcia usunięte');
+  await archiveLesson(id);
 };
+
 window.onLessonStatusChange = async function(sel, id){
-  await updateDoc(doc(db,'lessons',id), {status: sel.value});
-  showToast('Status zaktualizowany');
-};
-window.toggleLessonPayment = async function(id){
   const l = lessons.find(x=>x.id===id);
   if(!l) return;
-  const next = l.paymentStatus==='paid' ? 'unpaid' : 'paid';
-  // cofnięcie płatności kasuje ślad (kto, kiedy, jak) — jeden przypadkowy dotyk nie może tego zrobić
-  if(next==='unpaid' && !confirm(`Cofnąć płatność za zajęcia: ${l.studentName}, ${fmtDatePL(l.date)} ${l.time}?`)) return;
-  const payload = next==='paid'
-    ? {paymentStatus:'paid', paymentMethod: l.paymentMethod || 'cash', paidAt: Date.now(),
-       paidByName: currentUser.name || currentUser.email, paidById: currentUser.uid}
-    // cofnięcie płatności kasuje znacznik powiadomienia, żeby system mógł
-    // ponownie zgłosić zaległość, jeśli nadal nie będzie zapłacone
-    : {paymentStatus:'unpaid', reminderPaymentSent: false, paidAt: null, paidByName: null, paidById: null, paymentMethod: null};
-  await updateDoc(doc(db,'lessons',id), payload);
-  showToast(next==='paid' ? 'Oznaczono jako zapłacone' : 'Oznaczono jako niezapłacone');
+  const status = sel.value;
+  try{
+    await changeLesson(id, l, {status});
+    showToast('Status zaktualizowany');
+  }catch(e){
+    sel.value = l.status;
+    showToast(e.message || 'Błąd zapisu statusu');
+  }
 };
 
 /* --- Lesson edit modal: change date/time/instructor/payment/status, or delete --- */
 let editingLessonId = null;
-let pendingEditPayment = null;
 /* Roboczy stan edycji — typ zajęć, liczba osób i cena muszą przetrwać
    przerysowanie okna (zmiana typu przerysowuje formularz). */
 let editDraft = {lessonType:'individual', groupSize:2, price:0, priceTouched:false};
@@ -2500,13 +2545,12 @@ let editDraft = {lessonType:'individual', groupSize:2, price:0, priceTouched:fal
 window.openLessonEdit = function(id){
   editingLessonId = id;
   const l = lessons.find(x=>x.id===id);
-  pendingEditPayment = l ? l.paymentStatus : 'unpaid';
   // świeży stan — bez pozostałości po poprzednio edytowanych zajęciach
   editDraft = {
-    date: l?.date, time: l?.time, instructorId: l?.instructorId, instructorName: l?.instructorName, moreOpen: false,
+    original:l, date: l?.date, time: l?.time, instructorId: l?.instructorId, instructorName: l?.instructorName, moreOpen: false,
     lessonType: l?.lessonType || 'individual',
     groupSize: l?.groupSize && l.groupSize>1 ? l.groupSize : 2,
-    price: l?.clientPrice ?? settings.basePrice,
+    price: l && priceCents(l) !== null ? lessonPrice(l) : settings.basePrice,
     priceTouched: true // istniejąca cena jest źródłem prawdy, nie nadpisujemy jej automatycznie
   };
   renderLessonEditModal();
@@ -2531,11 +2575,9 @@ function renderLessonEditModal(){
   }
   const custom = d.time && !slotAvailability(d.instructorId, [d.date], editingLessonId).some(x=>x.time===d.time) ? d.time : '';
 
-  // ostrzeżenie o kolizji / nieobecności dla wybranego terminu
-  const clash = d.time ? overlappingLesson(lessons.filter(x=>x.date===d.date), d.instructorId, d.time, editingLessonId) : null;
-  const absent = d.time && absenceBlocksMinutes(d.instructorId, d.date, toMinutes(d.time));
-  const warn = clash ? `⚠️ O tej porze ${esc(d.instructorName)} ma już zajęcia (${esc(clash.studentName)}).`
-             : absent ? `⚠️ ${esc(d.instructorName)} ma wtedy zgłoszoną nieobecność.` : '';
+  const issue = d.time && changed ? scheduleIssue({...l, ...d}, lessons, absences, settings,
+    instructors.find(i=>i.uid===d.instructorId)) : null;
+  const warn = issue ? 'Wybrany termin: ' + issue : '';
 
   content.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:14px;">
@@ -2597,11 +2639,11 @@ function renderLessonEditModal(){
       <div class="opt-label">Cena za te zajęcia</div>
       <div class="field" style="margin-bottom:6px;max-width:200px;">
         <div style="position:relative;">
-          <input type="number" min="0" step="5" id="le-price" value="${d.price}" style="padding-right:52px;" oninput="onEditPriceInput(this)" ${canManage?'':'disabled'}>
+          <input type="number" min="0" step="0.01" id="le-price" value="${d.price}" style="padding-right:52px;" oninput="onEditPriceInput(this)" ${canManage && l.paymentStatus!=='paid'?'':'disabled'}>
           <span style="position:absolute;right:14px;top:50%;transform:translateY(-50%);color:var(--mist-dim);font-weight:700;font-size:13px;">zł</span>
         </div>
       </div>
-      ${canManage ? `<div style="margin-bottom:14px;">
+      ${canManage && l.paymentStatus!=='paid' ? `<div style="margin-bottom:14px;">
         <button type="button" class="icon-btn" onclick="resetEditPriceToDefault()">↺ Cena domyślna (${fmtMoney(settings.basePrice * (d.lessonType==='group' ? d.groupSize : 1))})</button>
       </div>` : ''}
 
@@ -2612,10 +2654,7 @@ function renderLessonEditModal(){
       </div>
 
       <div class="opt-label">Płatność</div>
-      <div class="choice-row">
-        <div class="choice-chip ${l.paymentStatus==='unpaid'?'selected pay-warn':''}" onclick="setEditPayment('unpaid', this)">Do zapłaty</div>
-        <div class="choice-chip ${l.paymentStatus==='paid'?'selected pay-ok':''}" onclick="setEditPayment('paid', this)">Zapłacono</div>
-      </div>
+      <div class="choice-row">${paymentControl(l, canManage)}</div>
 
       <div class="field"><label>Status</label>
         <select id="le-status" ${canManage?'':'disabled'}>
@@ -2629,10 +2668,10 @@ function renderLessonEditModal(){
     </details>
 
     ${canManage ? `
-    <button class="btn btn-primary btn-block" style="margin-bottom:10px;" onclick="saveLessonEdit()">${changed ? '✓ Zapisz nowy termin' : 'Zapisz zmiany'}</button>
+    <button id="le-save" class="btn btn-primary btn-block" style="margin-bottom:10px;" onclick="saveLessonEdit()">${changed ? '✓ Zapisz nowy termin' : 'Zapisz zmiany'}</button>
     <div style="display:flex;gap:10px;">
       <button class="btn btn-gold" style="flex:1;" onclick="openWizardForStudent('${escAttr(l.studentName)}','${escAttr(l.studentPhone)}')">＋ Kolejne zajęcia</button>
-      <button class="btn btn-outline" style="flex:0 0 auto;" onclick="deleteLessonFromEdit()">Usuń</button>
+      <button class="btn btn-outline" style="flex:0 0 auto;" onclick="deleteLessonFromEdit()" ${isUnpaid(l) || l.paymentStatus==='paid' ? 'disabled' : ''}>Archiwizuj</button>
     </div>` : `<div style="color:var(--mist-dim);font-size:13px;margin-top:6px;">Nie masz uprawnień do edycji tych zajęć.</div>`}
   `;
   restoreEditFormState();
@@ -2648,11 +2687,6 @@ window.setEditInstructor = function(sel){
   renderLessonEditModal();
 };
 window.onEditMoreToggle = function(el){ editDraft.moreOpen = el.open; };
-window.setEditPayment = function(status, el){
-  pendingEditPayment = status;
-  el.parentElement.querySelectorAll('.choice-chip').forEach(c=>c.classList.remove('selected','pay-ok','pay-warn'));
-  el.classList.add('selected', status==='paid'?'pay-ok':'pay-warn');
-};
 window.setEditLessonType = function(type){
   // zachowaj to, co użytkownik zdążył wpisać, zanim przerysujemy formularz
   captureEditFormState();
@@ -2663,7 +2697,7 @@ window.setEditLessonType = function(type){
   renderLessonEditModal();
 };
 window.onEditGroupSizeInput = function(el){
-  editDraft.groupSize = Math.max(2, Number(el.value)||2);
+  editDraft.groupSize = Number(el.value);
   if(!editDraft.priceTouched){
     editDraft.price = settings.basePrice * editDraft.groupSize;
     const p = document.getElementById('le-price');
@@ -2671,7 +2705,7 @@ window.onEditGroupSizeInput = function(el){
   }
 };
 window.onEditPriceInput = function(el){
-  editDraft.price = Number(el.value)||0;
+  editDraft.price = el.value;
   editDraft.priceTouched = true;
 };
 window.resetEditPriceToDefault = function(){
@@ -2686,8 +2720,8 @@ window.resetEditPriceToDefault = function(){
 function captureEditFormState(){
   const p = document.getElementById('le-price');
   const g = document.getElementById('le-groupsize');
-  if(p) editDraft.price = Number(p.value)||0;
-  if(g) editDraft.groupSize = Math.max(2, Number(g.value)||2);
+  if(p && !p.disabled) editDraft.price = p.value;
+  if(g) editDraft.groupSize = Number(g.value);
   // zapamiętaj też pozostałe pola, bo przerysowanie odtwarza je z rekordu
   ['le-status','le-level','le-notes'].forEach(id=>{
     const el = document.getElementById(id);
@@ -2702,58 +2736,44 @@ function restoreEditFormState(){
   });
 }
 window.saveLessonEdit = async function(){
-  const l = lessons.find(x=>x.id===editingLessonId);
-  if(!l) return;
+  const before = editDraft.original;
+  if(!before || before.id!==editingLessonId) return;
   captureEditFormState();
-  const date = editDraft.date, time = editDraft.time;
-  const instructorId = editDraft.instructorId, instructorName = editDraft.instructorName;
   const status = document.getElementById('le-status').value;
-  if(!date || !time){ showToast('Wybierz dzień i godzinę'); return; }
-  const level = Number(document.getElementById('le-level').value) || l.level;
-  const notes = (document.getElementById('le-notes')?.value || '').trim();
-  const lessonType = editDraft.lessonType;
-  const groupSize = lessonType==='group' ? Math.max(2, editDraft.groupSize) : 1;
-  const clientPrice = Math.max(0, editDraft.price);
-
-  const conflict = overlappingLesson(lessons.filter(x=>x.date===date), instructorId, time, editingLessonId);
-  if(conflict){
-    const ok = confirm(`Uwaga: ${instructorName} ma już zajęcia o ${time} tego dnia (uczeń: ${conflict.studentName}). Zapisać mimo to?`);
-    if(!ok) return;
+  const cents = moneyCents(editDraft.price);
+  const size = editDraft.lessonType==='group' ? editDraft.groupSize : 1;
+  if(!editDraft.date || !editDraft.time){ showToast('Wybierz dzień i godzinę'); return; }
+  if(cents===null && before.paymentStatus!=='paid'){ showToast('Podaj poprawną cenę z dokładnością do grosza'); return; }
+  if(!Number.isInteger(size) || size<1 || size>12 || editDraft.lessonType==='group' && size<2){
+    showToast('Grupa może mieć od 2 do 12 uczestników'); return;
   }
+  const fields = {
+    date:editDraft.date, time:editDraft.time, instructorId:editDraft.instructorId,
+    status, lessonType:editDraft.lessonType, groupSize:size,
+    level:Number(document.getElementById('le-level').value) || before.level,
+    notes:document.getElementById('le-notes').value.trim()
+  };
+  const changes = Object.fromEntries(Object.entries(fields).filter(([key,value])=>value!==before[key]));
+  if(before.paymentStatus!=='paid' && cents!==priceCents(before)) changes.clientPriceCents = cents;
+  if(!Object.keys(changes).length){ closeLessonEditModal(); return; }
+  const button = document.getElementById('le-save');
+  if(button?.disabled) return;
+  if(button) button.disabled = true;
   try{
-    const payload = {
-      date, time, instructorId, instructorName, status,
-      paymentStatus: pendingEditPayment,
-      ...(pendingEditPayment==='paid'
-        ? {paidAt: l.paidAt || Date.now(), paidByName: l.paidByName || currentUser.name, paidById: l.paidById || currentUser.uid, paymentMethod: l.paymentMethod || 'cash'}
-        : {reminderPaymentSent: false, paidAt: null, paidByName: null, paidById: null, paymentMethod: null}),
-      lessonType, groupSize, clientPrice, level, notes
-    };
-    // po przełożeniu zajęć poprzednie przypomnienie SMS jest nieaktualne
-    if(date!==l.date || time!==l.time) payload.reminderSent = false;
-    // przy zmianie instruktora przeliczamy jego wypłatę wg jego własnej stawki
-    if(instructorId !== l.instructorId){
-      const newInstr = instructors.find(i=>i.uid===instructorId);
-      payload.instructorPay = newInstr ? (newInstr.pricePerLesson ?? settings.instructorRateDefault) : settings.instructorRateDefault;
-    }
-    await updateDoc(doc(db,'lessons',editingLessonId), payload);
-    showToast(date!==l.date || time!==l.time ? `Przełożono na ${fmtDatePL(date)}, ${time}` : 'Zajęcia zaktualizowane');
+    await changeLesson(before.id, before, changes);
+    showToast('Zajęcia zaktualizowane');
     closeLessonEditModal();
-    calSelectedDate = date;
+    calSelectedDate = editDraft.date;
     renderPage();
-    // jeśli edycję otwarto z historii ucznia — odśwież tę listę
     if(studentDetailOpen && document.getElementById('student-modal-backdrop').classList.contains('active')){
       openStudentDetail(studentDetailOpen.name, studentDetailOpen.phone);
     }
-  }catch(e){
-    showToast('Błąd zapisu zmian');
-  }
+  }catch(e){ showToast(e.message || 'Błąd zapisu zmian'); }
+  finally{ if(button) button.disabled = false; }
 };
+
 window.deleteLessonFromEdit = async function(){
-  if(!confirm('Usunąć te zajęcia na stałe?')) return;
-  await deleteDoc(doc(db,'lessons',editingLessonId));
-  showToast('Zajęcia usunięte');
-  closeLessonEditModal();
+  if(await archiveLesson(editingLessonId)) closeLessonEditModal();
 };
 
 /* ============ STUDENTS PAGE (operator + instructor) ============ */
@@ -2770,36 +2790,39 @@ function studentDocId(key){
 }
 function buildStudentsMap(){
   const map = new Map();
-  lessons.forEach(l=>{
+  lessons.filter(l=>!l.archivedAt).forEach(l=>{
     const k = studentKey(l.studentName, l.studentPhone);
     if(!map.has(k)) map.set(k, {key:k, name:l.studentName, phone:l.studentPhone, count:0, lastDate:l.date, level:l.level, debt:0, unpaidCount:0});
     const s = map.get(k);
     s.count++;
-    if(isUnpaid(l)){ s.debt += lessonPrice(l); s.unpaidCount++; }
+    if(payable(l, settings)){ s.debt += priceCents(l); s.unpaidCount++; }
     if(l.date >= s.lastDate){ s.lastDate = l.date; s.level = l.level; }
   });
-  return [...map.values()].sort((a,b)=>b.lastDate.localeCompare(a.lastDate));
+  return [...map.values()].map(s=>({...s,debt:s.debt/100})).sort((a,b)=>b.lastDate.localeCompare(a.lastDate));
 }
 
 /* ============ PŁATNOŚCI (operator) ============ */
 function renderPaymentsPage(main){
   const debtors = outstandingByStudent();
   const overdue = overdueLessons();
-  const totalDebt = debtors.reduce((s,d)=>s+d.total,0);
-  const overdueTotal = overdue.reduce((s,l)=>s+lessonPrice(l),0);
+  const totalDebt = totalCents(debtors.flatMap(d=>d.lessons),priceCents)/100;
+  const overdueTotal = totalCents(overdue,priceCents)/100;
 
   // zapłacone dziś — dla kontroli kasy na koniec dnia
   // "dziś" = dzień przyjęcia płatności (paidAt), a nie data zajęć
-  const paidToday = lessons.filter(l=>l.paymentStatus==='paid' && (l.paidAt ? isoOfMs(l.paidAt) : l.date)===todayISO());
-  const cashToday = paidToday.filter(l=>(l.paymentMethod||'cash')==='cash').reduce((s,l)=>s+lessonPrice(l),0);
+  const netToday = cashForDay(lessons, todayISO()) / 100;
+  const cashToday = cashForDay(lessons, todayISO(), true) / 100;
+  const ready = lessons.filter(l=>payable(l, settings) && !isOverdue(l));
+  const missingDate = lessons.filter(l=>l.paymentStatus==='paid' && !Number.isFinite(timestampMs(l.paidAt))).length;
+  const unconfirmed = lessons.filter(l=>!l.archivedAt && l.status==='planned' && lessonEndsAtMs(l)<=Date.now());
 
   main.innerHTML = `
     <div class="page-head"><div><div class="page-sub">Kto ile zalega</div><h1>Płatności</h1></div></div>
 
     <div class="stats-grid">
       <div class="stat ${overdue.length>0?'c-danger':''}"><div class="num">${fmtMoney(overdueTotal)}</div><div class="lbl">Zaległe (po zajęciach)</div></div>
-      <div class="stat c-lv5"><div class="num">${fmtMoney(totalDebt)}</div><div class="lbl">Wszystko do zapłaty</div></div>
-      <div class="stat c-lv1"><div class="num">${fmtMoney(paidToday.reduce((s,l)=>s+lessonPrice(l),0))}</div><div class="lbl">Wpłynęło dziś</div></div>
+      <div class="stat c-lv5"><div class="num">${fmtMoney(totalDebt)}</div><div class="lbl">Do zapłaty za odbyte zajęcia</div></div>
+      <div class="stat c-lv1"><div class="num">${fmtMoney(netToday)}</div><div class="lbl">Wpływy netto dziś</div></div>
       <div class="stat"><div class="num">${fmtMoney(cashToday)}</div><div class="lbl">W tym gotówką</div></div>
     </div>
 
@@ -2808,29 +2831,34 @@ function renderPaymentsPage(main){
       <div style="color:var(--mist-dim);font-size:12.5px;margin-bottom:12px;">Zajęcia, które się skończyły ponad ${settings.paymentGraceMinutes ?? 20} min temu i wciąż nie są opłacone.</div>
       <div class="table-wrap"><table><thead><tr><th>Kursant</th><th>Data i godz.</th><th>Instruktor</th><th>Kwota</th><th>Zalega</th><th></th></tr></thead><tbody>
         ${overdue.sort((a,b)=>lessonEndsAtMs(a)-lessonEndsAtMs(b)).map(l=>`<tr>
-          <td class="name-cell">${avatarHtml(l.studentName)}<div><b>${esc(l.studentName)}</b><br><span style="color:var(--mist-dim);font-size:12px;">${phoneLabel(l.studentPhone)}</span></div></td>
-          <td>${fmtDatePL(l.date)}<br><span style="color:var(--mist-dim);font-size:12px;">${l.time}</span></td>
+          <td class="name-cell"><div class="name-inner">${avatarHtml(l.studentName)}<div><b>${esc(l.studentName)}</b><br><span style="color:var(--mist-dim);font-size:12px;">${phoneLabel(l.studentPhone)}</span></div></div></td>
+          <td>${fmtDatePL(l.date)}<br><span style="color:var(--mist-dim);font-size:12px;">${esc(l.time)}</span></td>
           <td>${esc(l.instructorName)}</td>
           <td><b>${fmtMoney(lessonPrice(l))}</b></td>
           <td><span class="badge" style="background:#E6394622;color:#E63946;">${fmtOverdue(overdueMinutes(l))}</span></td>
           <td><button class="btn btn-primary" style="padding:7px 12px;font-size:13px;" onclick="openPayModal('${escAttr(l.id)}')">Rozlicz</button></td>
         </tr>`).join('')}
       </tbody></table></div>
-    </div>` : `<div class="card"><div class="empty-state"><b>Brak zaległości</b>Wszystkie zakończone zajęcia są opłacone.</div></div>`}
+    </div>` : ''}
 
+    ${ready.length ? `<div class="card"><h3>Gotowe do rozliczenia</h3>${ready.map(l=>`<p>${esc(l.studentName)} · ${fmtDatePL(l.date)} ${esc(l.time)} · ${fmtMoney(lessonPrice(l))} ${paymentControl(l, true)}</p>`).join('')}</div>` : ''}
+    ${missingDate ? `<p>Starsze wpłaty bez daty (${missingDate}) są pomijane w kasie dziennej.</p>` : ''}
+    ${unconfirmed.length ? `<details class="card"><summary>Zajęcia do potwierdzenia (${unconfirmed.length})</summary>
+      ${unconfirmed.map(l=>`<p>${esc(l.studentName)} · ${fmtDatePL(l.date)} ${esc(l.time)}
+        <button class="icon-btn" onclick="openLessonEdit('${escAttr(l.id)}')">Ustaw status</button></p>`).join('')}</details>` : ''}
     <div class="card">
       <h3>Zestawienie po kursantach (${debtors.length})</h3>
       ${debtors.length===0 ? `<div class="empty-state"><b>Nikt nic nie zalega</b></div>` :
       `<div class="table-wrap"><table><thead><tr><th>Kursant</th><th>Telefon</th><th>Nieopłaconych zajęć</th><th>Łącznie</th><th>Najstarsze</th><th></th></tr></thead><tbody>
         ${debtors.map(d=>`<tr>
-          <td class="name-cell">${avatarHtml(d.name)}<b>${esc(d.name)}</b></td>
+          <td class="name-cell"><div class="name-inner">${avatarHtml(d.name)}<b>${esc(d.name)}</b></div></td>
           <td>${phoneLabel(d.phone)}</td>
           <td>${d.lessons.length}${d.overdueCount>0?` <span class="badge" style="background:#E6394622;color:#E63946;">${d.overdueCount} zaległe</span>`:''}</td>
           <td><b style="font-size:15px;">${fmtMoney(d.total)}</b></td>
           <td>${fmtDatePL([...d.lessons].sort((a,b)=>a.date.localeCompare(b.date))[0].date)}</td>
           <td><div class="actions-cell">
             <button class="icon-btn" onclick="openStudentDetail('${escAttr(d.name)}','${escAttr(d.phone)}')">Historia</button>
-            <button class="btn btn-primary" style="padding:7px 12px;font-size:13px;" onclick="payAllForStudent('${escAttr(d.name)}','${escAttr(d.phone)}')">Rozlicz wszystko</button>
+            <button class="btn btn-primary" style="padding:7px 12px;font-size:13px;" onclick="payAllForStudent('${escAttr(d.name)}','${escAttr(d.phone)}')" ${d.lessons.some(l=>payable(l, settings))?'':'disabled'}>Rozlicz gotowe</button>
           </div></td>
         </tr>`).join('')}
       </tbody></table></div>`}
@@ -2838,88 +2866,120 @@ function renderPaymentsPage(main){
   `;
 }
 
-/* --- Rozliczanie pojedynczych zajęć: kwota + forma płatności --- */
-let payingLessonId = null;
-window.openPayModal = function(id){
-  payingLessonId = id;
-  const l = lessons.find(x=>x.id===id);
-  if(!l) return;
+let paymentDraft = null;
+const MAX_PAYMENT_LESSONS = 400;
+
+function openPaymentDialog(records, mode){
+  if(records.length===0){ showToast('Brak odbytych zajęć do rozliczenia'); return; }
+  if(records.length>MAX_PAYMENT_LESSONS){ showToast('Jedno rozliczenie może obejmować do 400 zajęć. Rozlicz mniejszą grupę.'); return; }
+  const first = records[0];
+  const total = totalCents(records, mode==='payment' ? priceCents : l=>l.paidAmountCents ?? priceCents(l));
+  paymentDraft = {mode, rows:records.map(l=>({
+    id:l.id, cents:mode==='payment' ? priceCents(l) : l.paidAmountCents ?? priceCents(l),
+    lastEvent:l.paymentEventId ?? null, paidAt:timestampMs(l.paidAt)
+  }))};
   document.getElementById('pay-modal-content').innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:16px;">
-      <div><h3 style="font-size:20px;">${esc(l.studentName)}</h3>
-        <div style="color:var(--mist-dim);font-size:13px;">${fmtDatePL(l.date)}, ${l.time} · ${esc(l.instructorName)}</div></div>
-      <button class="wizard-close" style="font-size:22px;" onclick="closePayModal()">✕</button>
-    </div>
-    <div class="field"><label>Kwota (zł)</label><input type="number" id="pay-amount" min="0" step="5" value="${lessonPrice(l)}"></div>
-    <div class="opt-label">Forma płatności</div>
-    <div class="choice-row" id="pay-methods">
-      ${Object.entries(PAYMENT_METHODS).map(([k,v],idx)=>
-        `<div class="choice-chip ${idx===0?'selected':''}" data-method="${k}" onclick="selectPayMethod(this)">${v}</div>`).join('')}
-    </div>
-    <button class="btn btn-primary btn-block" style="margin-top:8px;" onclick="confirmPayment()">✓ Zapłacono</button>
-  `;
+    <h3>${mode==='payment' ? 'Rozlicz wpłatę' : 'Korekta lub zwrot'}</h3>
+    <p>${esc(first.studentName)} · ${records.length===1 ? fmtDatePL(first.date) + ' ' + esc(first.time) : records.length + ' odbytych zajęć'}</p>
+    <p>Pełna kwota <strong>${fmtMoney(total/100)}</strong></p>
+    ${mode==='payment' ? `<div class="field"><label for="pay-method">Metoda wpłaty</label>
+      <select id="pay-method" required><option value="">Wybierz metodę</option>${Object.entries(PAYMENT_METHODS).map(([id,label])=>`<option value="${id}">${label}</option>`).join('')}</select>
+    </div>` : `<div class="field"><label for="pay-kind">Co się stało?</label>
+      <select id="pay-kind" onchange="document.getElementById('pay-refund-fields').hidden=this.value!=='refund'"><option value="">Wybierz operację</option><option value="void">Błędnie oznaczono wpłatę</option><option value="refund">Zwrócono pełną kwotę</option></select>
+    </div><div class="field" id="pay-refund-fields" hidden><label for="pay-refund-method">Metoda zwrotu</label>
+      <select id="pay-refund-method"><option value="">Wybierz metodę</option>${Object.entries(PAYMENT_METHODS).map(([id,label])=>`<option value="${id}">${label}</option>`).join('')}</select>
+    </div><div class="field"><label for="pay-reason">Powód</label><input id="pay-reason" maxlength="160" required></div>`}
+    <button class="btn btn-primary" id="pay-confirm" onclick="confirmPayment()">Zapisz</button>
+    <button class="btn btn-outline" onclick="closePayModal()">Anuluj</button>`;
   document.getElementById('pay-modal-backdrop').classList.add('active');
-};
-window.closePayModal = function(){ document.getElementById('pay-modal-backdrop').classList.remove('active'); };
-window.selectPayMethod = function(el){
-  el.parentElement.querySelectorAll('.choice-chip').forEach(c=>c.classList.remove('selected'));
-  el.classList.add('selected');
-};
-window.confirmPayment = async function(){
-  const amount = Number(document.getElementById('pay-amount').value)||0;
-  const method = document.querySelector('#pay-methods .choice-chip.selected')?.dataset.method || 'cash';
-  try{
-    await updateDoc(doc(db,'lessons',payingLessonId), {
-      paymentStatus:'paid', clientPrice: amount, paymentMethod: method,
-      ...(amount !== lessonPrice(lessons.find(x=>x.id===payingLessonId)||{}) ? {originalPrice: lessons.find(x=>x.id===payingLessonId)?.originalPrice ?? lessonPrice(lessons.find(x=>x.id===payingLessonId)||{})} : {}),
-      paidAt: Date.now(), paidByName: currentUser.name || currentUser.email, paidById: currentUser.uid
-    });
-    showToast('Rozliczono: '+fmtMoney(amount));
-    closePayModal();
-  }catch(e){ showToast('Błąd zapisu płatności'); }
+}
+
+window.openPayModal = function(id){
+  const lesson = lessons.find(l=>l.id===id);
+  if(lesson && payable(lesson, settings)) openPaymentDialog([lesson],'payment');
+  else showToast('Najpierw oznacz zakończone zajęcia jako odbyte.');
 };
 
-/* "Rozlicz wszystko" — wybór formy płatności (wcześniej zawsze wpisywało gotówkę,
-   co zawyżało kasę), a zapis idzie jedną paczką: albo wszystko, albo nic. */
-let payingAll = null;
 window.payAllForStudent = function(name, phone){
   const key = studentKey(name, phone);
-  const mine = lessons.filter(l=>isUnpaid(l) && studentKey(l.studentName,l.studentPhone)===key);
-  if(mine.length===0){ showToast('Brak nieopłaconych zajęć'); return; }
-  const total = mine.reduce((s,l)=>s+lessonPrice(l),0);
-  payingAll = {key, name, phone};
-  document.getElementById('pay-modal-content').innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:16px;">
-      <div><h3 style="font-size:20px;">${esc(name)}</h3>
-        <div style="color:var(--mist-dim);font-size:13px;">${mine.length} nieopłaconych zajęć · razem <b style="color:var(--snow);">${fmtMoney(total)}</b></div></div>
-      <button class="wizard-close" style="font-size:22px;" onclick="closePayModal()">✕</button>
-    </div>
-    <div class="opt-label">Forma płatności</div>
-    <div class="choice-row" id="pay-methods">
-      ${Object.entries(PAYMENT_METHODS).map(([k,v],idx)=>
-        `<div class="choice-chip ${idx===0?'selected':''}" data-method="${k}" onclick="selectPayMethod(this)">${v}</div>`).join('')}
-    </div>
-    <button class="btn btn-primary btn-block" style="margin-top:8px;" onclick="confirmPayAll()">✓ Rozlicz ${fmtMoney(total)}</button>
-  `;
-  document.getElementById('pay-modal-backdrop').classList.add('active');
+  openPaymentDialog(lessons.filter(l=>payable(l, settings) && studentKey(l.studentName,l.studentPhone)===key),'payment');
 };
-window.confirmPayAll = async function(){
-  if(!payingAll) return;
-  const method = document.querySelector('#pay-methods .choice-chip.selected')?.dataset.method || 'cash';
-  const mine = lessons.filter(l=>isUnpaid(l) && studentKey(l.studentName,l.studentPhone)===payingAll.key);
-  const total = mine.reduce((s,l)=>s+lessonPrice(l),0);
+
+window.openPaymentCorrection = function(id){
+  const lesson = lessons.find(l=>l.id===id);
+  if(currentUser.role==='operator' && lesson?.paymentStatus==='paid') openPaymentDialog([lesson],'correction');
+};
+
+window.closePayModal = function(){
+  paymentDraft = null;
+  document.getElementById('pay-modal-backdrop').classList.remove('active');
+};
+
+async function commitPayment(draft, kind, method, reason){
+  const user = currentUser;
+  const eventId = crypto.randomUUID();
+  await runTransaction(db, async tx=>{
+    const refs = draft.rows.map(row=>doc(db,'lessons',row.id));
+    const snaps = await Promise.all(refs.map(ref=>tx.get(ref)));
+    const payloads = snaps.map((snap,i)=>{
+      if(!snap.exists()) throw new Error('Zajęcia zostały usunięte. Otwórz rozliczenie ponownie.');
+      const live = snap.data();
+      const row = draft.rows[i];
+      if((live.paymentEventId ?? null)!==row.lastEvent || !Object.is(timestampMs(live.paidAt), row.paidAt)){
+        throw new Error('Wpłata zmieniła się od otwarcia okna. Sprawdź bieżący stan.');
+      }
+      const isPayment = kind==='payment';
+      const cents = isPayment ? priceCents(live) : live.paidAmountCents ?? priceCents(live);
+      if(cents!==row.cents || cents===null ||
+        (isPayment ? !payable(live, settings) : user.role!=='operator' || live.paymentStatus!=='paid')){
+        throw new Error('Rozliczenie lub kwota uległy zmianie. Otwórz okno ponownie.');
+      }
+      if(kind!=='void' && !Object.hasOwn(PAYMENT_METHODS,method)){
+        throw new Error('Wybierz metodę rozliczenia.');
+      }
+      const change = {
+        paymentEventId:eventId,
+        paymentEvents:{
+          ...(live.paymentEvents || {}),
+          [eventId]:{kind, amountCents:cents, method:kind==='void' ? live.paymentMethod ?? null : method,
+            at:serverTimestamp(), by:user.uid, byName:user.name || user.email || user.uid, reason,
+            originalAt:kind==='void' ? live.paidAt ?? null : null}
+        },
+        paymentStatus:isPayment ? 'paid' : kind==='refund' ? 'refunded' : 'unpaid',
+        paidAmountCents:isPayment ? cents : null,
+        paidAt:isPayment ? serverTimestamp() : null,
+        paidByName:isPayment ? user.name || user.email || user.uid : null,
+        paidById:isPayment ? user.uid : null,
+        paymentMethod:isPayment ? method : null,
+        reminderPaymentSent:false
+      };
+      if(isPayment && !live.endsAt) change.endsAt = scheduleStamp(live.date, live.time, lessonMinutes(live));
+      if(!isPayment && !live.paymentEventId && !live.legacyPayment){
+        change.legacyPayment = {kind:'payment', at:live.paidAt ?? null, method:live.paymentMethod ?? null, amountCents:cents};
+      }
+      return change;
+    });
+    refs.forEach((ref,i)=>tx.update(ref,payloads[i]));
+  });
+}
+
+window.confirmPayment = async function(){
+  if(!navigator.onLine){ showToast('Rozliczenie wymaga połączenia z internetem'); return; }
+  const draft = paymentDraft;
+  const button = document.getElementById('pay-confirm');
+  if(!draft || button.disabled) return;
+  const kind = draft.mode==='payment' ? 'payment' : document.getElementById('pay-kind')?.value;
+  const method = document.getElementById(kind==='refund' ? 'pay-refund-method' : 'pay-method')?.value;
+  const reason = document.getElementById('pay-reason')?.value.trim() || '';
+  if((kind==='payment' || kind==='refund') && !Object.hasOwn(PAYMENT_METHODS,method)){ showToast('Wybierz metodę rozliczenia'); return; }
+  if(kind!=='payment' && (!['void','refund'].includes(kind) || !reason)){ showToast('Wybierz operację i podaj powód'); return; }
+  button.disabled = true;
   try{
-    for(let i=0;i<mine.length;i+=450){
-      const batch = writeBatch(db);
-      mine.slice(i,i+450).forEach(l=>batch.update(doc(db,'lessons',l.id), {
-        paymentStatus:'paid', paymentMethod:method, paidAt: Date.now(),
-        paidByName: currentUser.name || currentUser.email, paidById: currentUser.uid
-      }));
-      await batch.commit();
-    }
-    showToast(`Rozliczono ${mine.length} zajęć — ${fmtMoney(total)} (${PAYMENT_METHODS[method]})`);
-    closePayModal();
-  }catch(e){ showToast('Błąd zapisu płatności — nic nie zostało zmienione'); }
+    await commitPayment(draft, kind, method, reason);
+    if(paymentDraft===draft) closePayModal();
+    showToast(kind==='payment' ? 'Zapisano pełną wpłatę' : kind==='refund' ? 'Zapisano pełny zwrot' : 'Skorygowano oznaczenie wpłaty');
+  }catch(e){ showToast(e.message || 'Błąd zapisu rozliczenia'); }
+  finally{ button.disabled = false; }
 };
 
 function renderStudentsPage(main){
@@ -2957,7 +3017,7 @@ function renderStudentsList(){
       const lv = levelMeta(s.level);
       const hasNote = !!(studentNotes[studentDocId(s.key)]?.notes);
       return `<tr>
-        <td class="name-cell">${avatarHtml(s.name)}<b>${esc(s.name)}</b></td>
+        <td class="name-cell"><div class="name-inner">${avatarHtml(s.name)}<b>${esc(s.name)}</b></div></td>
         <td>${phoneLabel(s.phone)}</td>
         <td><span class="badge" style="background:${cssColor(lv.key)}22;color:${cssColor(lv.key)};"><span class="dot" style="background:${cssColor(lv.key)}"></span>${lv.n} — ${lv.label}</span></td>
         <td>${s.count}</td>
@@ -2982,7 +3042,7 @@ window.openStudentDetail = function(name, phone){
   studentDetailOpen = {name, phone};
   const key = studentKey(name, phone);
   const studentLessons = lessons
-    .filter(l=>studentKey(l.studentName, l.studentPhone)===key)
+    .filter(l=>!l.archivedAt && studentKey(l.studentName, l.studentPhone)===key)
     .sort((a,b)=>(b.date+b.time).localeCompare(a.date+a.time));
   const existingNote = studentNotes[studentDocId(key)] || {};
   const content = document.getElementById('student-modal-content');
@@ -3006,8 +3066,8 @@ window.openStudentDetail = function(name, phone){
       ${studentLessons.map(l=>{
         const lv = levelMeta(l.level);
         const canEdit = currentUser.role==='operator' || currentUser.canManageAll || l.instructorId===currentUser.uid;
-        const upcoming = l.date >= todayISO() && l.status!=='cancelled';
-        return `<tr${upcoming?' style="background:rgba(74,144,217,0.10);"':''}><td>${fmtDatePL(l.date)}${upcoming?'<br><span style="font-size:11px;color:var(--ice);font-weight:700;">NADCHODZĄCE</span>':''}</td><td>${l.time}</td><td>${esc(l.instructorName)}</td>
+        const upcoming = holdsTime(l) && schoolInstant(l.date,l.time)>Date.now();
+        return `<tr${upcoming?' style="background:rgba(74,144,217,0.10);"':''}><td>${fmtDatePL(l.date)}${upcoming?'<br><span style="font-size:11px;color:var(--ice);font-weight:700;">NADCHODZĄCE</span>':''}</td><td>${esc(l.time)}</td><td>${esc(l.instructorName)}</td>
         <td><span class="badge" style="background:${cssColor(lv.key)}22;color:${cssColor(lv.key)};">${lv.n}</span></td>
         <td>${statusBadge(l.status)}</td><td style="max-width:220px;">${l.notes ? esc(l.notes) : '<span style="color:var(--mist-dim);">—</span>'}</td>
         <td>${canEdit ? `<button class="icon-btn" onclick="openLessonEdit('${escAttr(l.id)}')" title="Zmień dzień lub godzinę">✎ Zmień</button>` : ''}</td></tr>`;
@@ -3037,12 +3097,13 @@ function renderInstructorsPage(main){
     <button class="btn btn-primary" onclick="openInstructorModal()">＋ Dodaj instruktora</button></div>
     <div class="card">
       ${instructors.length===0 ? `<div class="empty-state"><b>Brak instruktorów</b>Dodaj pierwsze konto instruktorskie.</div>` :
-      `<div class="table-wrap"><table><thead><tr><th>Imię</th><th>Uczy</th><th>E-mail</th><th>Stawka</th><th>Uprawnienia</th><th></th></tr></thead><tbody>
+      `<div class="table-wrap"><table><thead><tr><th>Imię</th><th>Uczy</th><th>E-mail</th><th>1 uczeń</th><th>Grupa (2+)</th><th>Uprawnienia</th><th></th></tr></thead><tbody>
       ${instructors.map(i=>`<tr>
-        <td class="name-cell">${avatarHtml(i.name)}<b>${esc(i.name)}</b></td>
+        <td class="name-cell"><div class="name-inner">${avatarHtml(i.name)}<b>${esc(i.name)}</b></div></td>
         <td><span class="badge" style="background:#4A90D922;color:#4A90D9;" title="${esc(disciplineLabel(i))}">${disciplineIcons(i)}</span></td>
         <td><span class="truncate" title="${esc(i.email)}">${esc(i.email)}</span></td>
-        <td>${fmtMoney(i.pricePerLesson)}</td>
+        <td>${fmtMoney(i.pricePerLesson ?? settings.instructorRateDefault)}</td>
+        <td>${i.pricePerGroupLesson == null ? 'Stawka podstawowa' : fmtMoney(i.pricePerGroupLesson)}</td>
         <td>${i.canManageAll ? '<span class="badge" style="background:#2FA84F22;color:#2FA84F;">Zarządza wszystkim</span>' : '<span class="badge" style="background:#8FA4B822;color:#8FA4B8;">Tylko swoje</span>'}${i.canSeeSharedSchedule===false ? ' <span class="badge" style="background:#F2A90022;color:#F2A900;">Bez wspólnego grafiku</span>' : ''}</td>
         <td><div class="actions-cell"><button class="icon-btn" onclick="openInstructorModal('${escAttr(i.uid)}')">Edytuj</button>
         <button class="icon-btn" onclick="openAbsenceModal('${escAttr(i.uid)}','${escAttr(i.name)}')">🚫 Nieobecność</button>
@@ -3062,7 +3123,8 @@ window.openInstructorModal = function(uid){
   document.getElementById('im-email').value = i ? i.email : '';
   document.getElementById('im-email-field').style.display = uid ? 'none' : 'block';
   document.getElementById('im-pass-field').style.display = uid ? 'none' : 'block';
-  document.getElementById('im-price').value = i ? i.pricePerLesson : settings.instructorRateDefault;
+  document.getElementById('im-price').value = i?.pricePerLesson ?? settings.instructorRateDefault;
+  document.getElementById('im-group-price').value = i?.pricePerGroupLesson ?? '';
   document.getElementById('im-canmanage').classList.toggle('on', i ? !!i.canManageAll : true);
   // domyślnie nowy instruktor uczy na nartach i widzi wspólny grafik
   document.getElementById('im-ski').classList.toggle('selected', i ? i.teachesSki !== false : true);
@@ -3111,7 +3173,7 @@ window.setInstructorPassword = async function(){
     const code = e?.code || '';
     // funkcja niewdrożona to najczęstszy przypadek — mówimy wprost, co zrobić
     if(code.includes('not-found') || code.includes('internal') || code.includes('unavailable')){
-      showToast('Funkcja updateInstructorCredentials nie jest wdrożona — użyj linku poniżej albo wdroż ją wg SETUP.md');
+      showToast('Funkcja updateInstructorCredentials nie jest wdrożona — użyj linku poniżej albo wdroż ją wg SETUP.txt');
     }else if(code.includes('permission-denied')){
       showToast('Brak uprawnień — tylko operator może zmieniać hasła');
     }else{
@@ -3137,7 +3199,17 @@ window.sendInstructorPasswordReset = async function(){
 
 window.saveInstructor = async function(){
   const name = document.getElementById('im-name').value.trim();
-  const price = Number(document.getElementById('im-price').value)||0;
+  const cents = moneyCents(document.getElementById('im-price').value);
+  if(cents===null){ showToast('Podaj prawidłową stawkę za zajęcia'); return; }
+  const price = cents / 100;
+  const groupInput = document.getElementById('im-group-price');
+  const groupValue = groupInput.value.trim();
+  const groupCents = moneyCents(groupValue);
+  if(groupInput.validity.badInput || groupValue && groupCents===null){
+    showToast('Podaj stawkę grupową z dokładnością do grosza albo zostaw pole puste');
+    return;
+  }
+  const pricePerGroupLesson = groupCents===null ? null : groupCents/100;
   const canManageAll = document.getElementById('im-canmanage').classList.contains('on');
   const canSeeSharedSchedule = document.getElementById('im-cansee').classList.contains('on');
   let teachesSki = document.getElementById('im-ski').classList.contains('selected');
@@ -3151,7 +3223,7 @@ window.saveInstructor = async function(){
   const btn = document.getElementById('im-save-btn'); btn.disabled = true;
   try{
     if(editingInstructorUid){
-      await updateDoc(doc(db,'users',editingInstructorUid), {name, pricePerLesson:price, canManageAll, canSeeSharedSchedule, teachesSki, teachesSnowboard, maxHoursPerDay, breakEnabled, breakAfterLessons, breakDuration});
+      await updateDoc(doc(db,'users',editingInstructorUid), {name, pricePerLesson:price, pricePerGroupLesson, canManageAll, canSeeSharedSchedule, teachesSki, teachesSnowboard, maxHoursPerDay, breakEnabled, breakAfterLessons, breakDuration});
       showToast('Zapisano zmiany');
     }else{
       const email = document.getElementById('im-email').value.trim();
@@ -3162,10 +3234,16 @@ window.saveInstructor = async function(){
       try{
         const secondaryAuth = getAuth(secondaryApp);
         const cred = await createUserWithEmailAndPassword(secondaryAuth, email, pass);
-        await setDoc(doc(db,'users',cred.user.uid), {
-          role:'instructor', name, email, pricePerLesson:price, canManageAll, canSeeSharedSchedule,
+        try{
+          await setDoc(doc(db,'users',cred.user.uid), {
+           role:'instructor', name, email, pricePerLesson:price, pricePerGroupLesson, canManageAll, canSeeSharedSchedule,
           teachesSki, teachesSnowboard, maxHoursPerDay, breakEnabled, breakAfterLessons, breakDuration, createdAt: serverTimestamp()
-        });
+          });
+        }catch(e){
+          try{ await deleteUser(cred.user); }
+          catch{ throw new Error('Zapis profilu nie powiódł się i konto wymaga sprawdzenia w Firebase Authentication.'); }
+          throw e;
+        }
         await signOut(secondaryAuth);
         showToast('Konto instruktora utworzone');
       } finally {
@@ -3187,16 +3265,17 @@ window.saveInstructor = async function(){
 };
 
 window.removeInstructor = async function(uid){
-  const future = lessons.filter(l=>l.instructorId===uid && l.date>=todayISO() && l.status!=='cancelled');
-  const warn = future.length>0
-    ? `\n\nUWAGA: ten instruktor ma ${future.length} nadchodzących zajęć — zostaną w grafiku, ale trzeba je ręcznie przepisać na kogoś innego.`
-    : '';
-  if(!confirm(`Usunąć profil tego instruktora?${warn}\n\n(Konto logowania trzeba osobno usunąć w konsoli Firebase Authentication)`)) return;
+  const future = lessons.filter(l=>l.instructorId===uid && holdsTime(l) && lessonEndsAtMs(l)>Date.now());
+  if(future.length){
+    showToast('Instruktor nadal ma ' + future.length + ' nadchodzących zajęć. Najpierw je przełóż lub odwołaj.');
+    return;
+  }
+  if(!confirm('Usunąć profil instruktora? Konto logowania pozostanie w Firebase Authentication.')) return;
   try{
     // usuwamy też zgłoszone przez niego nieobecności, żeby nie zostawały
     // osierocone wpisy blokujące terminy w grafiku
     const theirAbsences = absences.filter(a=>a.instructorId===uid);
-    await Promise.all(theirAbsences.map(a=>deleteDoc(doc(db,'absences',a.id))));
+    for(const absence of theirAbsences) await removeAbsenceRecord(absence.id);
     await deleteDoc(doc(db,'users',uid));
     showToast('Profil usunięty');
   }catch(e){
@@ -3206,159 +3285,94 @@ window.removeInstructor = async function(uid){
 
 /* ============ STATS PAGE (operator) ============ */
 function renderStatsPage(main){
-  const now = new Date();
-  const monthStr = `${now.getFullYear()}-${pad(now.getMonth()+1)}`;
-  const monthLessons = lessons.filter(l=>l.date.startsWith(monthStr) && l.status!=='cancelled');
-  // przychód i wypłaty liczymy tylko za zajęcia do dziś — zaplanowane na przyszłość
-  // jeszcze niczego nie zarobiły (wcześniej zawyżały przychód i marżę)
-  const doneLessons = monthLessons.filter(l=>l.date<=todayISO());
-  const totalRevenue = doneLessons.reduce((s,l)=>s+lessonPrice(l),0);
-  const totalPayout = doneLessons.reduce((s,l)=>s+(l.instructorPay||0),0);
-  const totalHours = sumHours(monthLessons);
-  const unpaid = doneLessons.filter(l=>l.paymentStatus!=='paid').reduce((s,l)=>s+lessonPrice(l),0);
-
-  const byInstructor = {};
-  monthLessons.forEach(l=>{
-    if(!byInstructor[l.instructorId]) byInstructor[l.instructorId] = {name:l.instructorName, count:0, payout:0, minutes:0};
-    byInstructor[l.instructorId].count++;
-    if(l.date<=todayISO()) byInstructor[l.instructorId].payout += (l.instructorPay||0);
-    byInstructor[l.instructorId].minutes += lessonMinutes(l);
-  });
-  const rows = Object.values(byInstructor).sort((a,b)=>b.count-a.count);
-
+  const monthStr = todayISO().slice(0,7);
+  const monthLessons = lessons.filter(l=>l.date.startsWith(monthStr) && l.status!=='cancelled' && l.status!=='noshow');
+  const doneLessons = monthLessons.filter(l=>taught(l,settings));
+  const totalRevenue = totalCents(doneLessons,priceCents)/100;
+  const totalPayout = totalCents(doneLessons,payCents)/100;
+  const due = totalCents(doneLessons.filter(isUnpaid),priceCents)/100;
+  const byInstructor = new Map();
+  for(const l of monthLessons){
+    if(!byInstructor.has(l.instructorId)) byInstructor.set(l.instructorId,
+      {name:l.instructorName, planned:0, done:0, payout:0});
+    const row = byInstructor.get(l.instructorId);
+    if(taught(l,settings)){
+      row.done += lessonMinutes(l);
+      row.payout += payCents(l);
+    }else if(!l.archivedAt) row.planned += lessonMinutes(l);
+  }
+  const rows = [...byInstructor.values()].sort((a,b)=>b.done-a.done);
   main.innerHTML = `
-    <div class="page-head"><div><div class="page-sub">${MONTHS[now.getMonth()]} ${now.getFullYear()}</div><h1>Statystyki</h1></div></div>
+    <div class="page-head"><div><div class="page-sub">${MONTHS[Number(monthStr.slice(5))-1]} ${monthStr.slice(0,4)}</div><h1>Statystyki</h1></div></div>
     <div class="stats-grid">
-      <div class="stat c-lv2"><div class="num">${monthLessons.length}</div><div class="lbl">Zajęć w tym miesiącu</div></div>
-      <div class="stat c-lv1"><div class="num">${totalHours.toFixed(0)}h</div><div class="lbl">Godzin łącznie</div></div>
-      <div class="stat c-lv5"><div class="num">${fmtMoney(totalRevenue)}</div><div class="lbl">Przychód (do dziś)</div></div>
-      <div class="stat"><div class="num">${fmtMoney(totalRevenue-totalPayout)}</div><div class="lbl">Marża (po wypłatach)</div></div>
-      <div class="stat c-danger"><div class="num">${fmtMoney(unpaid)}</div><div class="lbl">Do zapłaty od klientów</div></div>
+      <div class="stat c-lv2"><div class="num">${doneLessons.length}</div><div class="lbl">Odbyte zajęcia</div></div>
+      <div class="stat c-lv1"><div class="num">${fmtDuration(totalMinutes(doneLessons))}</div><div class="lbl">Czas odbytych zajęć</div></div>
+      <div class="stat c-lv5"><div class="num">${fmtMoney(totalRevenue)}</div><div class="lbl">Wartość odbytych zajęć</div></div>
+      <div class="stat"><div class="num">${fmtMoney(totalRevenue-totalPayout)}</div><div class="lbl">Wartość po naliczeniu wypłat</div></div>
+      <div class="stat c-danger"><div class="num">${fmtMoney(due)}</div><div class="lbl">Do zapłaty za odbyte zajęcia</div></div>
     </div>
     <div class="card">
       <h3>Instruktorzy w tym miesiącu</h3>
-      ${rows.length===0 ? `<div class="empty-state"><b>Brak danych</b>Jeszcze żadnych zajęć w tym miesiącu.</div>` :
-      `<div class="table-wrap"><table><thead><tr><th>Instruktor</th><th>Zajęcia</th><th>Godziny</th><th>Wypłata (do dziś)</th></tr></thead><tbody>
-      ${rows.map(r=>`<tr><td class="name-cell">${avatarHtml(r.name)}<b>${esc(r.name)}</b></td><td>${r.count}</td><td>${(r.minutes/60).toFixed(1)}h</td><td>${fmtMoney(r.payout)}</td></tr>`).join('')}
-      </tbody></table></div>`}
+      ${rows.length===0 ? '<div class="empty-state">Brak zajęć w tym miesiącu.</div>' :
+      `<div class="table-wrap"><table><thead><tr><th>Instruktor</th><th>Czas zaplanowany lub do potwierdzenia</th><th>Czas odbytych zajęć</th><th>Naliczona wypłata</th></tr></thead>
+      <tbody>${rows.map(r=>`<tr><td class="name-cell"><div class="name-inner">${avatarHtml(r.name)}<b>${esc(r.name)}</b></div></td><td>${fmtDuration(r.planned)}</td><td>${fmtDuration(r.done)}</td><td>${fmtMoney(r.payout/100)}</td></tr>`).join('')}</tbody></table></div>`}
     </div>
-
-    <div class="card danger-zone">
-      <h3>🗑️ Czyszczenie statystyk</h3>
-      <div style="color:var(--mist-dim);font-size:13px;margin-bottom:16px;line-height:1.5;">
-        Usuwa <b>zapisane zajęcia</b>, na których opierają się statystyki. Operacji nie da się cofnąć —
-        rozważ najpierw pobranie kopii danych przyciskiem poniżej.
-        Wszystkich zajęć w bazie: <b style="color:var(--snow);">${lessons.length}</b>.
-      </div>
-
-      <button class="btn btn-outline" style="margin-bottom:18px;" onclick="exportLessonsCsv()">⭳ Pobierz kopię (CSV)</button>
-
-      <div class="opt-label">Zakres czyszczenia</div>
-      <div class="grid grid-2" style="margin-bottom:12px;">
-        <div class="field" style="margin-bottom:0;">
-          <label>Instruktor</label>
-          <select id="clear-instructor">
-            <option value="">Wszyscy instruktorzy</option>
-            ${instructors.map(i=>`<option value="${i.uid}">${esc(i.name)}</option>`).join('')}
-          </select>
-        </div>
-        <div class="field" style="margin-bottom:0;">
-          <label>Zajęcia starsze niż (opcjonalnie)</label>
-          <input type="date" id="clear-before-date">
-        </div>
-      </div>
-      <div style="color:var(--mist-dim);font-size:12px;margin-bottom:14px;">
-        Puste pola = brak ograniczenia. Np. sam instruktor bez daty = wszystkie jego zajęcia;
-        sama data = zajęcia wszystkich sprzed tej daty (przydatne po zakończeniu sezonu).
-      </div>
-
-      <button class="btn btn-danger btn-block" onclick="clearStatistics()">Usuń zajęcia z wybranego zakresu</button>
-    </div>
-  `;
+    <div class="card">
+      <h3>Eksport danych</h3>
+      <button class="btn btn-outline" onclick="exportLessonsCsv()">Zajęcia i rozliczenia (CSV)</button>
+      <button class="btn btn-outline" onclick="exportLessonsJson()">Pełne rekordy zajęć (JSON)</button>
+    </div>`;
 }
 
-/* Kopia zapasowa przed czyszczeniem — prosty CSV otwierany w Excelu. */
+function downloadData(content,type,filename){
+  const url = URL.createObjectURL(new Blob([content],{type}));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+
+function csvCell(value){
+  const raw = String(value ?? '');
+  const safe = typeof value==='string' && /^[\s]*[=+\-@]|^[\t\r\n]/.test(raw) ? "'" + raw : raw;
+  return '"' + safe.replace(/"/g,'""') + '"';
+}
+
 window.exportLessonsCsv = function(){
-  if(lessons.length===0){ showToast('Brak zajęć do wyeksportowania'); return; }
-  const head = ['Data','Godzina','Uczen','Telefon','Instruktor','Poziom','Typ','Uczestnicy','Cena','Wyplata','Platnosc','Forma','Kto przyjal','Kiedy','Status','Uwagi'];
-  const rows = [...lessons].sort((a,b)=>(a.date+a.time).localeCompare(b.date+b.time)).map(l=>[
-    l.date, l.time, l.studentName, l.studentPhone, l.instructorName, l.level,
-    l.lessonType==='group'?'grupowe':'indywidualne', l.groupSize||1,
-    l.clientPrice||0, l.instructorPay||0,
-    l.paymentStatus==='paid'?'zaplacone':'do zaplaty',
-    l.paymentMethod ? (PAYMENT_METHODS[l.paymentMethod]||l.paymentMethod) : '',
-    l.paidByName || '',
-    l.paidAt ? new Date(l.paidAt).toLocaleString('pl-PL') : '',
-    STATUS_LABELS[l.status]||l.status, (l.notes||'').replace(/[\r\n]+/g,' ')
+  const head = ['ID','Data','Godzina','Minuty','Uczeń','Telefon','Instruktor','Typ','Uczestnicy','Cena PLN','Wypłata PLN',
+    'Status płatności','Metoda','Przyjmujący','Data wpłaty','Status zajęć','Archiwum','Uwagi'];
+  const rows = lessons.map(l=>[
+    l.id,l.date,l.time,lessonMinutes(l),l.studentName,l.studentPhone,l.instructorName,l.lessonType,l.groupSize,
+    lessonPrice(l),payCents(l)/100,l.paymentStatus,PAYMENT_METHODS[l.paymentMethod] || '',l.paidByName,
+    Number.isFinite(timestampMs(l.paidAt)) ? new Date(timestampMs(l.paidAt)).toLocaleString('pl-PL',{timeZone:'Europe/Warsaw'}) : '',
+    STATUS_LABELS[l.status] || l.status,l.archivedAt?'tak':'',l.notes
   ]);
-  const csv = [head, ...rows]
-    .map(r=>r.map(v=>`"${String(v ?? '').replace(/"/g,'""')}"`).join(';'))
-    .join('\r\n');
-  const blob = new Blob(['\uFEFF'+csv], {type:'text/csv;charset=utf-8;'});
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `zajecia-${todayISO()}.csv`;
-  a.click();
-  URL.revokeObjectURL(url);
-  showToast('Pobrano kopię danych');
+  downloadData('\uFEFF'+[head,...rows].map(r=>r.map(csvCell).join(';')).join('\r\n'),
+    'text/csv;charset=utf-8','zajecia-'+todayISO()+'.csv');
 };
 
-window.clearStatistics = async function(){
-  const instructorId = document.getElementById('clear-instructor').value;
-  const beforeDate = document.getElementById('clear-before-date').value;
-
-  let target = [...lessons];
-  if(instructorId) target = target.filter(l=>l.instructorId===instructorId);
-  if(beforeDate) target = target.filter(l=>l.date < beforeDate);
-
-  // nieopłaconych zajęć nie kasujemy — to należności; usunięcie zgubiłoby dług
-  const unpaidSkipped = target.filter(isUnpaid).length;
-  target = target.filter(l=>!isUnpaid(l));
-
-  if(target.length===0){ showToast(unpaidSkipped>0 ? `Pominięto ${unpaidSkipped} nieopłaconych zajęć — najpierw je rozlicz` : 'Brak zajęć pasujących do tego zakresu'); return; }
-
-  const who = instructorId ? (instructors.find(i=>i.uid===instructorId)?.name || 'wybranego instruktora') : 'wszystkich instruktorów';
-  const when = beforeDate ? ` sprzed ${fmtDatePL(beforeDate)}` : '';
-  const revenue = target.reduce((s,l)=>s+lessonPrice(l),0);
-
-  if(!confirm(`Usunąć ${target.length} zajęć — ${who}${when}?\n\nŁącznie na kwotę ${fmtMoney(revenue)}.${unpaidSkipped>0?`\n(Pominięto ${unpaidSkipped} nieopłaconych zajęć — nie są usuwane.)`:''}\nTEJ OPERACJI NIE DA SIĘ COFNĄĆ.`)) return;
-
-  const typed = prompt(`Ostateczne potwierdzenie.\n\nWpisz USUŃ (wielkimi literami), aby trwale usunąć ${target.length} zajęć:`);
-  if(typed !== 'USUŃ'){ showToast('Anulowano — nic nie usunięto'); return; }
-
-  try{
-    // Firestore przyjmuje maks. 500 operacji na paczkę
-    for(let i=0; i<target.length; i+=450){
-      const batch = writeBatch(db);
-      target.slice(i, i+450).forEach(l=>batch.delete(doc(db,'lessons',l.id)));
-      await batch.commit();
-    }
-    showToast(`Usunięto ${target.length} zajęć`);
-  }catch(e){
-    showToast('Błąd usuwania: '+(e.message||''));
-  }
+window.exportLessonsJson = function(){
+  downloadData(JSON.stringify({version:APP_VERSION,exportedAt:new Date().toISOString(),lessons},null,2),
+    'application/json','zajecia-'+todayISO()+'.json');
 };
+
 
 /* ============ MY STATS PAGE (instructor) ============ */
 function renderMyStatsPage(main){
-  const mine = lessons.filter(l=>l.instructorId===currentUser.uid && l.status!=='cancelled');
-  const now = new Date();
-  const monthStr = `${now.getFullYear()}-${pad(now.getMonth()+1)}`;
-  const monthMine = mine.filter(l=>l.date.startsWith(monthStr));
-  // porównanie na tekstach ISO — new Date('2026-08-22') jest interpretowane
-  // jako północ UTC, co przy polskiej strefie gubiło/dokładało jeden dzień
-  const weekAgoD = new Date(); weekAgoD.setDate(weekAgoD.getDate()-7);
-  const weekAgoIso = `${weekAgoD.getFullYear()}-${pad(weekAgoD.getMonth()+1)}-${pad(weekAgoD.getDate())}`;
-  const weekMine = mine.filter(l=>l.date >= weekAgoIso && l.date <= todayISO());
-  const earnings = monthMine.reduce((s,l)=>s+(l.instructorPay||0),0);
+  const mine = lessons.filter(l=>l.instructorId===currentUser.uid && l.status!=='cancelled' && l.status!=='noshow');
+  const today = todayISO();
+  const monthMine = mine.filter(l=>l.date.startsWith(today.slice(0,7)));
+  const done = monthMine.filter(l=>taught(l,settings));
+  const weekMine = mine.filter(l=>l.date>=shiftDay(today,-6) && l.date<=today && taught(l,settings));
+  const earnings = totalCents(done,payCents)/100;
   main.innerHTML = `
     <div class="page-head"><div><div class="page-sub">${esc(currentUser.name)}</div><h1>Moje godziny</h1></div></div>
     <div class="stats-grid">
       <div class="stat c-lv2"><div class="num">${weekMine.length}</div><div class="lbl">Zajęcia (7 dni)</div></div>
       <div class="stat c-lv1"><div class="num">${monthMine.length}</div><div class="lbl">Zajęcia w miesiącu</div></div>
-      <div class="stat"><div class="num">${sumHours(monthMine).toFixed(1)}h</div><div class="lbl">Godziny w miesiącu</div></div>
-      <div class="stat c-lv5"><div class="num">${fmtMoney(earnings)}</div><div class="lbl">Zarobek w miesiącu</div></div>
+      <div class="stat"><div class="num">${fmtDuration(totalMinutes(done))}</div><div class="lbl">Czas odbytych zajęć</div></div>
+      <div class="stat c-lv5"><div class="num">${fmtMoney(earnings)}</div><div class="lbl">Naliczona wypłata w miesiącu</div></div>
     </div>
     <div class="cols">
     ${renderPushCard()}
@@ -3388,8 +3402,8 @@ function renderMyStatsPage(main){
       <h3>Ostatnie zajęcia</h3>
       ${mine.length===0 ? `<div class="empty-state"><b>Brak zajęć</b></div>` :
       `<div class="table-wrap"><table><thead><tr><th>Data</th><th>Godz.</th><th>Uczeń</th><th>Poziom</th><th>Status</th><th>Wypłata</th></tr></thead><tbody>
-      ${mine.slice(-15).reverse().map(l=>{const lv=levelMeta(l.level);return `<tr><td>${fmtDatePL(l.date)}</td><td>${l.time}</td><td>${esc(l.studentName)}</td>
-      <td><span class="badge" style="background:${cssColor(lv.key)}22;color:${cssColor(lv.key)};">${lv.n}</span></td><td>${statusBadge(l.status)}</td><td>${fmtMoney(l.instructorPay)}</td></tr>`}).join('')}
+      ${mine.slice(-15).reverse().map(l=>{const lv=levelMeta(l.level);return `<tr><td>${fmtDatePL(l.date)}</td><td>${esc(l.time)}</td><td>${esc(l.studentName)}</td>
+      <td><span class="badge" style="background:${cssColor(lv.key)}22;color:${cssColor(lv.key)};">${lv.n}</span></td><td>${statusBadge(l.status)}</td><td>${taught(l,settings)?fmtMoney(payCents(l)/100):'—'}</td></tr>`}).join('')}
       </tbody></table></div>`}
     </div>
     </div>
@@ -3414,10 +3428,9 @@ let remDate = null;   // dzień, dla którego pokazujemy kolejkę SMS
 
 function renderRemindersPage(main){
   if(!remDate){
-    const t = new Date(); t.setDate(t.getDate()+1);
-    remDate = `${t.getFullYear()}-${pad(t.getMonth()+1)}-${pad(t.getDate())}`;
+    remDate = shiftDay(todayISO(),1);
   }
-  const dayAll = lessons.filter(l=>l.date===remDate && l.status!=='cancelled')
+  const dayAll = lessons.filter(l=>l.date===remDate && holdsTime(l))
     .sort((a,b)=>a.time.localeCompare(b.time));
   const queue = dayAll.filter(l=>smsDecision(l).send);
   const pending = queue.filter(l=>!l.reminderSent);
@@ -3462,7 +3475,7 @@ function renderRemindersPage(main){
             <div class="sms-num">${idx+1}</div>
             <div class="sms-body">
               <b>${esc(l.studentName)}</b> <span style="color:var(--mist-dim);">${phoneLabel(l.studentPhone)}</span>
-              <div class="sms-reason">${l.time} · ${esc(l.instructorName)} · ${esc(smsDecision(l).reason)}</div>
+              <div class="sms-reason">${esc(l.time)} · ${esc(l.instructorName)} · ${esc(smsDecision(l).reason)}</div>
               <div class="sms-preview">${esc(smsMessageFor(l))}</div>
             </div>
             <div class="sms-actions">
@@ -3477,7 +3490,7 @@ function renderRemindersPage(main){
     ${sent.length>0 ? `<div class="card">
       <h3>✓ Wysłane (${sent.length})</h3>
       <div class="table-wrap"><table><thead><tr><th>Godz.</th><th>Kursant</th><th>Telefon</th><th></th></tr></thead><tbody>
-        ${sent.map(l=>`<tr><td><b>${l.time}</b></td><td>${esc(l.studentName)}</td><td>${phoneLabel(l.studentPhone)}</td>
+        ${sent.map(l=>`<tr><td><b>${esc(l.time)}</b></td><td>${esc(l.studentName)}</td><td>${phoneLabel(l.studentPhone)}</td>
         <td><button class="icon-btn" onclick="unmarkSmsSent('${escAttr(l.id)}')">Cofnij</button></td></tr>`).join('')}
       </tbody></table></div>
     </div>` : ''}
@@ -3486,7 +3499,7 @@ function renderRemindersPage(main){
       <h3>Pominięte regułami (${skipped.length})</h3>
       <div style="color:var(--mist-dim);font-size:12.5px;margin-bottom:12px;">Te osoby nie dostaną SMS-a. Możesz to zmienić pojedynczo.</div>
       <div class="table-wrap"><table><thead><tr><th>Godz.</th><th>Kursant</th><th>Dlaczego pominięty</th><th></th></tr></thead><tbody>
-        ${skipped.map(l=>`<tr><td><b>${l.time}</b></td><td>${esc(l.studentName)}</td>
+        ${skipped.map(l=>`<tr><td><b>${esc(l.time)}</b></td><td>${esc(l.studentName)}</td>
         <td><span style="color:var(--mist-dim);font-size:12.5px;">${esc(smsDecision(l).reason)}</span></td>
         <td>${l.studentPhone ? `<button class="icon-btn" onclick="setSmsOverride('${escAttr(l.id)}','force')">📩 Wyślij mimo to</button>` : ''}</td></tr>`).join('')}
       </tbody></table></div>
@@ -3498,8 +3511,7 @@ function renderRemindersPage(main){
 window.remShift = function(d){ remDate = shiftDate(remDate, d); renderPage(); };
 window.remJump = function(iso){ if(iso){ remDate = iso; renderPage(); } };
 window.remJumpTomorrow = function(){
-  const t = new Date(); t.setDate(t.getDate()+1);
-  remDate = `${t.getFullYear()}-${pad(t.getMonth()+1)}-${pad(t.getDate())}`;
+  remDate = shiftDay(todayISO(),1);
   renderPage();
 };
 window.markSmsSent = async function(id){
@@ -3625,7 +3637,7 @@ function renderSettingsPage(main){
       <button class="btn btn-primary" onclick="saveSettings()">Zapisz ustawienia</button>
       <div style="color:var(--mist-dim);font-size:12.5px;margin-top:10px;line-height:1.5;">
         Powiadomienia wysyła funkcja <b>sendDailyBrief</b> w chmurze — musi być wdrożona,
-        żeby to działało (patrz functions-example.js i SETUP.md). Każdy instruktor musi
+        żeby to działało (patrz functions-example.js i SETUP.txt). Każdy instruktor musi
         dodatkowo raz zezwolić na powiadomienia na swoim telefonie, w zakładce „Moje godziny”.
         Instruktorzy bez zajęć danego dnia nie dostają powiadomienia.
       </div>
@@ -3687,6 +3699,8 @@ function renderSettingsPage(main){
 
     <div class="card">
       <h3>💰 Płatności</h3>
+      <div class="field"><label for="set-vapid-key">Publiczny klucz Web Push (VAPID)</label><input id="set-vapid-key" value="${esc(settings.vapidPublicKey||'')}" autocomplete="off"></div>
+
       <div class="field" style="max-width:260px;">
         <label>Po ilu minutach od końca zajęć uznać brak płatności za zaległość</label>
         <input type="number" min="0" max="1440" step="5" id="set-pay-grace" value="${settings.paymentGraceMinutes ?? 20}">
@@ -3703,7 +3717,6 @@ function renderSettingsPage(main){
 
     <div class="card">
       <h3>Integracje</h3>
-      <div class="field"><label>Adres bramki SMS (URL Cloud Function)</label><input id="set-smsurl" value="${esc(settings.smsWebhookUrl||'')}" placeholder="https://europe-central2-twojprojekt.cloudfunctions.net/sendReminders"></div>
       <button class="btn btn-primary" onclick="saveSettings()">Zapisz ustawienia</button>
     </div>
     </div>
@@ -3733,25 +3746,143 @@ window.highlightDurationPreset = function(){
 ===================================================================== */
 
 /* Czy dany instruktor jest wolny o danej godzinie, w każdym z wybranych dni */
-function instructorAvailabilityAt(instructorId, dates, time, ignoreId){
-  const res = {freeDates:[], blockedDates:[]};
-  const instr = instructors.find(i=>i.uid===instructorId)
-    || (currentUser.uid===instructorId ? currentUser : null);
-  const minutes = toMinutes(time);
-  dates.forEach(date=>{
-    const dayLessons = lessons.filter(l=>l.date===date && l.status!=='cancelled' && l.id!==ignoreId);
-    const taken = !!overlappingLesson(dayLessons, instructorId, time);
-    const pb = personalBreakWindow(instr, date);
-    const inBreak = pb && minutes < pb.end && minutes + settings.lessonDuration > pb.start;
-    const inAbsence = absenceBlocksMinutes(instructorId, date, minutes);
-    const maxHours = instr?.maxHoursPerDay || null;
-    const maxSlots = maxHours ? Math.floor(maxHours*60/settings.lessonDuration) : Infinity;
-    const overLimit = dayLessons.filter(l=>l.instructorId===instructorId).length >= maxSlots && !taken;
-    const reason = taken?'zajęte':inAbsence?'nieobecność':inBreak?'przerwa':overLimit?'limit godzin':null;
-    if(reason) res.blockedDates.push({date, reason});
-    else res.freeDates.push(date);
+function instructorAvailabilityAt(instructorId, dates, time, ignoreId, gridOnly = false){
+  const result = {freeDates:[], blockedDates:[]};
+  const instructor = instructors.find(i=>i.uid===instructorId) || (currentUser.uid===instructorId ? currentUser : null);
+  const existing = lessons.find(l=>l.id===ignoreId);
+  for(const date of dates){
+    const candidate = {id:ignoreId, date, time, instructorId, durationMinutes:existing ? lessonMinutes(existing) : settings.lessonDuration};
+    const reason = scheduleIssue(candidate, lessons, absences, settings, instructor, {gridOnly});
+    if(reason) result.blockedDates.push({date, reason});
+    else result.freeDates.push(date);
+  }
+  return result;
+}
+
+function readsSharedSchedule(){
+  return currentUser.role==='operator' || currentUser.canManageAll===true || currentUser.canSeeSharedSchedule!==false;
+}
+
+function scheduleQuery(name, date){
+  const predicates = [];
+  if(date) predicates.push(where('date','==',date));
+  if(!readsSharedSchedule()) predicates.push(where('instructorId','==',currentUser.uid));
+  return query(collection(db,name),...predicates);
+}
+
+function dayRevisionRef(date, instructorId){
+  return doc(db,'scheduleDays',date + '_' + instructorId);
+}
+
+function touchDay(tx, state, date, instructorId){
+  tx.set(state.ref, {date, instructorId, updatedAt:serverTimestamp()});
+}
+
+async function loadInstructorConfig(tx, instructorId){
+  const [config,instructor] = await Promise.all([
+    tx.get(doc(db,'settings','general')),
+    tx.get(doc(db,'users',instructorId))
+  ]);
+  return {
+    config:{...defaultSettings, ...(config.data() || {})},
+    instructor:instructor.exists() ? instructor.data() : null
+  };
+}
+
+async function loadDay(tx, date, instructorId, needSchedule = true){
+  const ref = dayRevisionRef(date, instructorId);
+  await tx.get(ref);
+  if(!needSchedule) return {ref};
+  const [pricing, lessonSnap, absenceSnap] = await Promise.all([
+    loadInstructorConfig(tx,instructorId),
+    getDocsFromServer(scheduleQuery('lessons',date)),
+    getDocsFromServer(scheduleQuery('absences',date))
+  ]);
+  return {
+    ref, ...pricing,
+    lessons:lessonSnap.docs.map(d=>({...d.data(), id:d.id})),
+    absences:absenceSnap.docs.map(d=>d.data())
+  };
+}
+
+function scheduleStamp(date, time, duration){
+  return Timestamp.fromMillis(schoolInstant(date,time) + duration * 60000);
+}
+
+async function changeLesson(id, before, changes){
+  const ref = doc(db,'lessons',id);
+  await runTransaction(db, async tx=>{
+    const snap = await tx.get(ref);
+    if(!snap.exists() || snap.data().archivedAt) throw new Error('Zajęcia są już niedostępne.');
+    const live = readLesson(snap);
+    for(const key of Object.keys(changes)){
+      const current = key==='clientPriceCents' ? priceCents(live) : live[key];
+      const original = key==='clientPriceCents' ? priceCents(before) : before[key];
+      if(current !== original && changes[key] !== current) throw new Error('Ktoś zmienił te zajęcia. Otwórz je ponownie.');
+    }
+    const after = {...live, ...changes};
+    const duration = lessonMinutes(live);
+    const newInstructor = live.instructorId!==after.instructorId;
+    const rateChanged = newInstructor || isGroupLesson(live)!==isGroupLesson(after);
+    const moved = newInstructor || after.date!==live.date || after.time!==live.time;
+    const scheduleChanged = moved || holdsTime(live)!==holdsTime(after);
+    if(live.paymentStatus==='paid' && (moved || changes.clientPriceCents!==undefined || after.status!=='completed' && after.status!==live.status)){
+      throw new Error('Najpierw rozlicz korektę lub zwrot zapisanej wpłaty.');
+    }
+    if(after.status==='completed' && (after.status!==live.status || moved) &&
+      schoolInstant(after.date,after.time) + duration * 60000 > Date.now()){
+      throw new Error('Zajęcia można oznaczyć jako odbyte po ich zakończeniu.');
+    }
+    if(after.status==='noshow' && after.status!==live.status && lessonEndsAtMs(live)>Date.now()){
+      throw new Error('Nieobecność kursanta oznacz po zakończeniu terminu.');
+    }
+    if(after.archivedAt && (unpaid(live) || live.paymentStatus==='paid')){
+      throw new Error('Rozlicz lub odwołaj zajęcia przed archiwizacją.');
+    }
+    const payload = {...changes};
+    if(changes.clientPriceCents!==undefined) payload.clientPrice = changes.clientPriceCents/100;
+    let pricing;
+    if(scheduleChanged){
+      const differentDay = live.date!==after.date || live.instructorId!==after.instructorId;
+      const next = await loadDay(tx, after.date, after.instructorId, holdsTime(after) || rateChanged);
+      const old = differentDay ? await loadDay(tx, live.date, live.instructorId, false) : next;
+      if(holdsTime(after)){
+        const reason = scheduleIssue({...after, durationMinutes:duration}, next.lessons, next.absences,
+          next.config, next.instructor, {allowPast:!moved});
+        if(reason) throw new Error('Termin niedostępny: ' + reason + '.');
+      }
+      touchDay(tx, next, after.date, after.instructorId);
+      if(differentDay) touchDay(tx, old, live.date, live.instructorId);
+      pricing = next;
+      if(moved){
+        payload.durationMinutes = duration;
+        payload.endsAt = scheduleStamp(after.date, after.time, duration);
+        payload.reminderSent = false;
+        payload.reminderPaymentSent = false;
+      }
+    }
+    if(rateChanged){
+      pricing ??= await loadInstructorConfig(tx,after.instructorId);
+      const {instructor,config} = pricing;
+      const cents = instructor && instructorRateCents(instructor,after,config);
+      if(cents===null) throw new Error('Brak prawidłowej stawki instruktora.');
+      payload.instructorPayCents = cents;
+      payload.instructorPay = cents/100;
+      if(newInstructor) payload.instructorName = instructor.name || instructor.email || 'Instruktor';
+    }
+    if(!live.endsAt && after.status==='completed') payload.endsAt = scheduleStamp(after.date, after.time, duration);
+    tx.update(ref, payload);
   });
-  return res;
+}
+
+async function archiveLesson(id){
+  const lesson = lessons.find(l=>l.id===id);
+  if(!lesson || !confirm('Przenieść zajęcia do archiwum?')) return false;
+  try{
+    await changeLesson(id, lesson, {archivedAt:serverTimestamp()});
+    showToast('Zajęcia przeniesione do archiwum');
+    return true;
+  }catch(e){ showToast(e.message || 'Błąd archiwizacji'); return false; }
 }
 
 /* Siatka godzin dla KONKRETNEGO instruktora (tryb: najpierw instruktor) */
@@ -3765,13 +3896,13 @@ function slotAvailability(instructorId, dates, ignoreId){
   });
   if(instructorId){
     slotMap.forEach((entry, time)=>{
-      const av = instructorAvailabilityAt(instructorId, dates, time, ignoreId);
+      const av = instructorAvailabilityAt(instructorId, dates, time, ignoreId, !ignoreId);
       entry.freeDates = av.freeDates;
       entry.blockedDates = av.blockedDates;
     });
   }else{
     // brak wybranego instruktora — wszystkie godziny formalnie "wolne"
-    slotMap.forEach(entry=>{ entry.freeDates = [...dates]; });
+    slotMap.forEach(entry=>{ entry.freeDates = dates.filter(date=>generateDaySlots(date).slots.includes(entry.minutes)); });
   }
   return [...slotMap.entries()].map(([time,v])=>({time, ...v})).sort((a,b)=>a.minutes-b.minutes);
 }
@@ -3789,15 +3920,13 @@ function slotAvailabilityAnyInstructor(dates){
     const freeSomewhere = new Set();
     let anyFullyFree = 0;
     instructors.forEach(i=>{
-      const av = instructorAvailabilityAt(i.uid, dates, time);
+      const av = instructorAvailabilityAt(i.uid, dates, time, null, true);
       av.freeDates.forEach(d=>freeSomewhere.add(d));
       if(av.freeDates.length === dates.length) anyFullyFree++;
     });
     entry.freeInstructors = anyFullyFree;
     entry.freeDates = [...freeSomewhere];
-    if(anyFullyFree === 0){
-      entry.blockedDates = dates.map(d=>({date:d, reason:'brak wolnych instruktorów'}));
-    }
+    entry.blockedDates = dates.filter(d=>!freeSomewhere.has(d)).map(date=>({date, reason:'brak wolnych instruktorów'}));
   });
   return [...slotMap.entries()].map(([time,v])=>({time, ...v})).sort((a,b)=>a.minutes-b.minutes);
 }
@@ -3829,10 +3958,10 @@ window.openWizard = function(){
     instructorId: currentUser.role==='instructor' ? currentUser.uid : null,
     instructorName: currentUser.role==='instructor' ? currentUser.name : null,
     time:null, times:[], runLen:1, customTime:'', customByDate:{}, perDay:false, timesByDate:{}, name:'', countryCode:'+48', phone:'', phoneSkipped:false, level:null,
-    lessonType:'individual', groupSize:2, paymentStatus:'unpaid', notes:'',
+    lessonType:'individual', groupSize:2, notes:'',
     price: settings.basePrice, priceTouched:false
   };
-  const d = new Date(); wCalMonth = d.getMonth(); wCalYear = d.getFullYear();
+  const d = todayISO(); wCalMonth = Number(d.slice(5,7))-1; wCalYear = Number(d.slice(0,4));
   document.getElementById('wizard-title').textContent = 'Nowy zapis';
   document.getElementById('wizard-overlay').classList.add('active');
   renderLiftTrack();
@@ -3843,7 +3972,7 @@ window.openWizard = function(){
 window.openWizardAt = function(dateIso, time, uid, name){
   openWizard();
   wData.dates = [dateIso];
-  wData.time = time; wData.times = [time]; wData.perDay = false; wData.timesByDate = {};
+  wData.time = time; wData.times = [time]; wData.customTime = generateDaySlots(dateIso).slots.includes(toMinutes(time)) ? "" : time; wData.perDay = false; wData.timesByDate = {};
   wData.instructorId = uid;
   wData.instructorName = name;
   const d = new Date(dateIso+'T12:00:00'); wCalMonth = d.getMonth(); wCalYear = d.getFullYear();
@@ -3887,12 +4016,11 @@ window.openWizardForStudent = function(name, phone){
     level: last.level,
     lessonType: last.lessonType || 'individual',
     groupSize: last.groupSize && last.groupSize>1 ? last.groupSize : 2,
-    paymentStatus: 'unpaid',
     notes: '',
-    price: last.clientPrice ?? settings.basePrice,
-    priceTouched: true
+    price: settings.basePrice,
+    priceTouched: false
   };
-  const d = new Date(); wCalMonth = d.getMonth(); wCalYear = d.getFullYear();
+  const d = todayISO(); wCalMonth = Number(d.slice(5,7))-1; wCalYear = Number(d.slice(0,4));
   document.getElementById('wizard-title').textContent = `Kolejne zajęcia — ${last.studentName}`;
   // zamknij okna, z których wywołano akcję
   document.getElementById('lesson-edit-modal-backdrop').classList.remove('active');
@@ -3943,11 +4071,15 @@ function slotCadence(){ return settings.lessonDuration + (settings.breakBetweenL
    obiadowej). Zwraca null, jeśli któryś jest zajęty albo nie przylega do poprzedniego. */
 function runFrom(list, startTime, k){
   const i = list.findIndex(x=>x.time===startTime);
-  if(i<0 || k<=1) return [startTime];
+  if(i<0 || !list[i].freeDates.length) return null;
+  if(k<=1) return [startTime];
   const out = [];
+  let commonDates = list[i].freeDates;
   for(let j=0;j<k;j++){
     const e = list[i+j];
-    if(!e || e.freeDates.length===0) return null;
+    if(!e) return null;
+    commonDates = commonDates.filter(date=>e.freeDates.includes(date));
+    if(!commonDates.length) return null;
     if(j>0 && e.minutes - list[i+j-1].minutes !== slotCadence()) return null;
     out.push(e.time);
   }
@@ -4053,7 +4185,7 @@ function renderWizardStep(){
       <div class="instr-pick">${instructors.map(i=>{
         let mark = '', cls = '';
         if(withAvailability && wData.time){
-          const av = instructorAvailabilityAt(i.uid, dates, wData.time);
+          const av = instructorAvailabilityAt(i.uid, dates, wData.time, null, !wData.customTime);
           if(av.freeDates.length===0){ mark = '🚫 '; cls = 'unavailable'; }
           else if(av.freeDates.length < dates.length){ mark = '⚠️ '; cls = 'partial'; }
           else { mark = '✓ '; }
@@ -4239,21 +4371,15 @@ function renderWizardStep(){
             <input type="number" min="2" max="12" value="${wData.groupSize}" oninput="onGroupSizeInput(this)">
           </div>` : ''}
 
-          <div class="opt-label">Cena za jedne zajęcia${bookingPairs().length>1?` (łącznie za ${bookingPairs().length} zajęć: ${fmtMoney(wData.price*bookingPairs().length)})`:''}</div>
+          <div class="opt-label" id="w-price-label">Cena za jedne zajęcia${bookingPairs().length>1?` (łącznie za ${bookingPairs().length} zajęć: ${fmtMoney(wData.price*bookingPairs().length)})`:''}</div>
           <div class="field" style="margin-bottom:6px;">
             <div style="position:relative;">
-              <input type="number" min="0" step="5" id="w-price-input" value="${wData.price}" style="padding-right:52px;" oninput="onPriceInput(this)">
+              <input type="number" min="0" step="0.01" id="w-price-input" value="${wData.price}" style="padding-right:52px;" oninput="onPriceInput(this)">
               <span style="position:absolute;right:14px;top:50%;transform:translateY(-50%);color:var(--mist-dim);font-weight:700;font-size:13px;">zł</span>
             </div>
           </div>
           <div style="margin-bottom:14px;">
             <button type="button" class="icon-btn" onclick="resetPriceToDefault()">↺ Cena domyślna (${fmtMoney(settings.basePrice * (wData.lessonType==='group' ? wData.groupSize : 1))})</button>
-          </div>
-
-          <div class="opt-label">Płatność</div>
-          <div class="choice-row">
-            <div class="choice-chip ${wData.paymentStatus==='unpaid'?'selected pay-warn':''}" onclick="setPaymentStatus('unpaid')">Do zapłaty</div>
-            <div class="choice-chip ${wData.paymentStatus==='paid'?'selected pay-ok':''}" onclick="setPaymentStatus('paid')">Zapłacono</div>
           </div>
 
           <div class="opt-label">Uwagi (opcjonalnie)</div>
@@ -4319,6 +4445,7 @@ window.pickInstructor = function(uid, name){
 };
 window.setRunLen = function(n){ wData.runLen = n; renderWizardStep(); };
 window.pickTime = function(t){
+  if(!isPerDay() && !wData.times.includes(t) && (wData.pickOrder==='time' ? slotAvailabilityAnyInstructor(wData.dates) : slotAvailability(wData.instructorId,wData.dates)).find(s=>s.time===t)?.freeDates.length===0) return;
   // "najpierw godzina": jedna godzina i potem wybór instruktora
   if(!isPerDay() && (wData.pickOrder||'instructor')==='time'){
     wData.times = [t]; syncTime(); renderWizardStep(); return;
@@ -4424,7 +4551,7 @@ window.onPhoneFieldInput = function(el){
 
 window.setLessonType = function(type){ wData.lessonType = type; renderWizardStep(); };
 window.onGroupSizeInput = function(el){
-  wData.groupSize = Math.max(2, Number(el.value)||2);
+  wData.groupSize = Number(el.value);
   if(!wData.priceTouched){
     wData.price = settings.basePrice * wData.groupSize;
     const priceEl = document.getElementById('w-price-input');
@@ -4432,19 +4559,29 @@ window.onGroupSizeInput = function(el){
     const hint = el.closest('.optional-block')?.querySelector('.icon-btn');
     if(hint) hint.textContent = `↺ Cena domyślna (${fmtMoney(wData.price)})`;
   }
+  updateWizardPriceLabel();
 };
 window.onPriceInput = function(el){
-  wData.price = Number(el.value)||0;
+  wData.price = el.value;
   wData.priceTouched = true;
+  updateWizardPriceLabel();
 };
 window.resetPriceToDefault = function(){
   wData.priceTouched = false;
   wData.price = settings.basePrice * (wData.lessonType==='group' ? wData.groupSize : 1);
   const priceEl = document.getElementById('w-price-input');
   if(priceEl) priceEl.value = wData.price;
+  updateWizardPriceLabel();
   showToast('Przywrócono cenę domyślną');
 };
-window.setPaymentStatus = function(status){ wData.paymentStatus = status; renderWizardStep(); };
+function updateWizardPriceLabel(){
+  const label = document.getElementById('w-price-label');
+  if(!label) return;
+  const count = bookingPairs().length;
+  const cents = moneyCents(wData.price);
+  label.textContent = 'Cena za jedne zajęcia' + (count>1 && cents!==null
+    ? ' (łącznie za ' + count + ': ' + fmtMoney(cents*count/100) + ')' : '');
+}
 window.onNotesInput = function(el){ wData.notes = el.value; };
 
 /* ============ DOSTĘPNOŚĆ: klikalne <div>y jako przyciski ============
@@ -4504,132 +4641,82 @@ MODAL_IDS.forEach(id=>{
   if(el) el.addEventListener('click', (e)=>{ if(e.target === el) el.classList.remove('active'); });
 });
 
-/* Zapis zajęć w transakcji pod ID zależnym od terminu (data_godzina_instruktor).
-   Dwie osoby zapisujące jednocześnie ten sam termin nie mogą już oboje wygrać:
-   druga transakcja zobaczy zajęty dokument i zakończy się błędem "slot-taken". */
-async function createLessonAtomic(data){
-  const slotKey = `${data.date}_${data.time.replace(':','')}_${data.instructorId}`;
-  return runTransaction(db, async (tx)=>{
-    const ref = doc(db,'lessons',slotKey);
-    const snap = await tx.get(ref);
-    if(snap.exists()){
-      const x = snap.data();
-      const sameSlot = x.date===data.date && x.time===data.time && x.instructorId===data.instructorId;
-      if(sameSlot && x.status!=='cancelled'){
-        const err = new Error('slot-taken'); err.code = 'slot-taken'; throw err;
-      }
-      // dokument pod tym ID jest po odwołaniu lub został przeniesiony — nie nadpisujemy historii
-      const other = doc(collection(db,'lessons'));
-      tx.set(other, data);
-      return other.id;
+async function createLessonsForDay(date, times, base, customTime){
+  const refs = times.map(()=>doc(collection(db,'lessons')));
+  return runTransaction(db, async tx=>{
+    const day = await loadDay(tx, date, base.instructorId);
+    const durationMinutes = day.config.lessonDuration;
+    const instructorPayCents = day.instructor && instructorRateCents(day.instructor,base,day.config);
+    if(instructorPayCents===null) throw new Error('Brak prawidłowej stawki instruktora.');
+    const additions = [];
+    for(let i=0;i<times.length;i++){
+      const time = times[i];
+      const candidate = {...base, id:refs[i].id, date, time, durationMinutes, status:'planned'};
+      const issue = scheduleIssue(candidate, [...day.lessons,...additions], day.absences, day.config, day.instructor,
+        {gridOnly:time!==customTime});
+      if(issue) throw new Error(time + ' — ' + issue);
+      additions.push(candidate);
     }
-    tx.set(ref, data);
-    return ref.id;
+    touchDay(tx, day, date, base.instructorId);
+    additions.forEach(({id,...candidate},i)=>tx.set(refs[i], {
+      ...candidate, instructorName:day.instructor.name || day.instructor.email || 'Instruktor', instructorPayCents,
+      instructorPay:instructorPayCents/100, endsAt:scheduleStamp(date,candidate.time,durationMinutes),
+      paymentStatus:'unpaid', reminderSent:false, createdAt:serverTimestamp()
+    }));
+    return additions.length;
   });
 }
 
 window.submitWizard = async function(){
-  const btn = document.getElementById('wizard-next-btn');
-  const pairs = bookingPairs();
-  if(pairs.length === 0){ showToast('Wybierz co najmniej jedną godzinę'); return; }
-  const label = pr => `${fmtDatePL(pr.date)} ${pr.time}`;
-
-  // godziny wybrane tego samego dnia nie mogą nakładać się na siebie
-  for(const d of [...wData.dates]){
-    const ts = timesFor(d).map(toMinutes).sort((a,b)=>a-b);
-    for(let i=1;i<ts.length;i++){
-      if(ts[i]-ts[i-1] < settings.lessonDuration){
-        showToast(`Godziny ${fromMinutes(ts[i-1])} i ${fromMinutes(ts[i])} (${fmtDatePL(d)}) nakładają się`);
-        return;
-      }
-    }
+  if(!navigator.onLine){ showToast('Zapis terminu wymaga połączenia z internetem'); return; }
+  const button = document.getElementById('wizard-next-btn');
+  if(button.disabled) return;
+  const data = wData;
+  const dates = [...new Set(data.dates)].sort();
+  if(!data.instructorId || !allTimesChosen()){ showToast('Wybierz instruktora i godziny dla każdego dnia'); return; }
+  if(!data.name.trim() || !data.level){ showToast('Podaj dane oraz poziom ucznia'); return; }
+  const clientPriceCents = moneyCents(data.price);
+  const groupSize = data.lessonType==='group' ? data.groupSize : 1;
+  if(clientPriceCents===null){ showToast('Podaj poprawną cenę z dokładnością do grosza'); return; }
+  if(!Number.isInteger(groupSize) || groupSize<1 || groupSize>12 || data.lessonType==='group' && groupSize<2){
+    showToast('Grupa może mieć od 2 do 12 uczestników'); return;
   }
-
-  // Sprawdzenia tuż przed zapisem — dane mogły się zmienić, odkąd wybrano
-  // godziny (ktoś inny mógł w tym czasie zająć termin albo instruktor mógł
-  // zgłosić nieobecność). Sprawdzamy każdą parę dzień + godzina.
-  const clashes = [], absentPairs = [];
-  pairs.forEach(pr=>{
-    const c = overlappingLesson(lessons.filter(l=>l.date===pr.date), wData.instructorId, pr.time);
-    if(c) clashes.push({...pr, name:c.studentName});
-    else if(absenceBlocksMinutes(wData.instructorId, pr.date, toMinutes(pr.time))) absentPairs.push(pr);
-  });
-
-  if(clashes.length === pairs.length){
-    showToast('Wybrane terminy są już zajęte');
-    return;
-  }
-  let toBook = pairs.filter(pr=>!clashes.some(c=>c.date===pr.date && c.time===pr.time));
-  if(clashes.length > 0){
-    const ok = confirm(
-      `${clashes.length} z ${pairs.length} terminów jest już zajętych:\n` +
-      clashes.map(c=>`• ${label(c)} — ${c.name}`).join('\n') +
-      `\n\nZapisać ucznia na pozostałe ${toBook.length}?`);
-    if(!ok) return;
-  }
-  if(absentPairs.length > 0){
-    const ok = confirm(
-      `Instruktor ma zgłoszoną nieobecność w terminach:\n` +
-      absentPairs.map(label).join('\n') + `\n\nZapisać mimo to?`);
-    if(!ok) toBook = toBook.filter(pr=>!absentPairs.some(a=>a.date===pr.date && a.time===pr.time));
-  }
-  if(toBook.length === 0){ showToast('Nie wybrano żadnego terminu do zapisania'); return; }
-
-  // dzienny limit godzin instruktora (kilka godzin jednego dnia łatwo go przekracza)
-  const instructor = instructors.find(i=>i.uid===wData.instructorId) || (currentUser.role==='instructor' ? currentUser : null);
-  if(instructor?.maxHoursPerDay){
-    const maxSlots = Math.floor(instructor.maxHoursPerDay*60/settings.lessonDuration);
-    const over = [...new Set(toBook.map(pr=>pr.date))].filter(d=>{
-      const existing = lessons.filter(l=>l.date===d && l.instructorId===wData.instructorId && l.status!=='cancelled').length;
-      return existing + toBook.filter(pr=>pr.date===d).length > maxSlots;
-    });
-    if(over.length>0 && !confirm(`Instruktor przekroczy dzienny limit (${instructor.maxHoursPerDay} h) w dniach:\n${over.map(fmtDatePL).join('\n')}\n\nZapisać mimo to?`)) return;
-  }
-
-  btn.disabled = true; btn.textContent = 'Zapisywanie…';
+  const base = {
+    instructorId:data.instructorId, studentName:data.name.trim(), studentPhone:data.phone ? data.countryCode + data.phone : '',
+    level:data.level, clientPriceCents, clientPrice:clientPriceCents/100, lessonType:data.lessonType,
+    groupSize, notes:data.notes.trim(), createdBy:currentUser.uid
+  };
+  const requests = dates.map(date=>({date,times:timesFor(date),customTime:isPerDay()?data.customByDate[date]:data.customTime}));
+  button.disabled = true;
+  button.textContent = 'Zapisywanie…';
   try{
-    const instructorPay = instructor ? (instructor.pricePerLesson ?? settings.instructorRateDefault) : settings.instructorRateDefault;
-    const base = {
-      durationMinutes: settings.lessonDuration,
-      instructorId: wData.instructorId,
-      instructorName: wData.instructorName,
-      studentName: wData.name.trim(),
-      studentPhone: wData.phone ? wData.countryCode + wData.phone : '',
-      level: wData.level,
-      clientPrice: wData.price,
-      instructorPay: instructorPay,
-      lessonType: wData.lessonType,
-      groupSize: wData.lessonType==='group' ? wData.groupSize : 1,
-      paymentStatus: wData.paymentStatus,
-      notes: wData.notes.trim(),
-      status: 'planned',
-      reminderSent: false,
-      createdBy: currentUser.uid,
-      createdAt: serverTimestamp()
-    };
-    // każda godzina to osobne zajęcia — można je potem edytować niezależnie
-    const results = await Promise.allSettled(toBook.map(pr => createLessonAtomic({...base, date: pr.date, time: pr.time})));
-    const okPairs = toBook.filter((pr,i)=>results[i].status==='fulfilled');
-    if(okPairs.length===0){
-      const why = results[0].reason;
-      throw new Error(why?.code==='slot-taken' ? 'ten termin przed chwilą zajął ktoś inny' : (why?.message||'nieznany błąd'));
+    const results = await Promise.allSettled(requests.map(r=>createLessonsForDay(r.date,r.times,base,r.customTime)));
+    if(wData!==data) return;
+    const saved = results.reduce((sum,result)=>sum+(result.status==='fulfilled'?result.value:0),0);
+    const failed = requests.filter((_,i)=>results[i].status==='rejected');
+    const details = results.flatMap((result,i)=>result.status==='rejected'
+      ? [fmtDatePL(requests[i].date) + ': ' + (result.reason?.message || 'błąd zapisu')] : []);
+    if(failed.length){
+      if(saved){
+        data.dates = failed.map(r=>r.date);
+        if(failed.length===1){
+          data.times = failed[0].times;
+          data.customTime = failed[0].customTime || '';
+          syncTime();
+        }
+      }
+      showToast('Zapisano ' + saved + ' zajęć. ' + details.join(' · '));
+      renderWizardStep();
+      return;
     }
-    const lost = results.length - okPairs.length;
-    const dayCount = new Set(okPairs.map(pr=>pr.date)).size;
-    showToast(lost>0
-      ? `Zapisano ${okPairs.length} z ${results.length} zajęć — resztę terminów zajął ktoś inny`
-      : (okPairs.length===1 ? 'Uczeń zapisany na zajęcia'
-         : `Uczeń zapisany na ${okPairs.length} zajęć${dayCount>1?` (${dayCount} dni)`:''}`));
-    toBook = okPairs;
+    showToast('Zapisano zajęcia (' + saved + ')');
     closeWizard();
-    calSelectedDate = toBook[0].date;
+    calSelectedDate = dates[0];
     currentPage = 'grafik';
     renderPage();
-  }catch(e){
-    showToast('Błąd zapisu: '+(e.message||''));
   }finally{
-    btn.disabled = false;
-    btn.textContent = 'Zatwierdź zapis';
+    button.disabled = false;
+    button.textContent = 'Zatwierdź zapis';
   }
 };
 </script>
