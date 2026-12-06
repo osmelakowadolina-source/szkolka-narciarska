@@ -285,6 +285,11 @@ input,select,textarea{font-family:inherit;}
 .grid-3{grid-template-columns:repeat(3,minmax(0,1fr));}
 .grid-4{grid-template-columns:repeat(4,minmax(0,1fr));}
 .stats-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:14px;margin-bottom:18px;min-width:0;}
+.stats-period{margin-bottom:0;width:min(100%,240px);}
+.report-breakdown{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr));gap:10px;margin:12px 0 20px;}
+.report-breakdown div{min-width:0;background:var(--navy);border:1px solid var(--navy-3);border-radius:8px;padding:8px 10px;}
+.report-breakdown dt{font-size:12px;color:var(--mist-dim);}
+.report-breakdown dd{margin:4px 0 0;font-weight:700;}
 @media(max-width:900px){.grid-2,.grid-3,.grid-4{grid-template-columns:minmax(0,1fr) minmax(0,1fr);}}
 @media(max-width:640px){
   .grid-2,.grid-3,.grid-4{grid-template-columns:minmax(0,1fr);}
@@ -911,12 +916,16 @@ details.edit-more[open]{padding-bottom:6px;}
   </div>
 </div>
 
+<div class="modal-backdrop" id="instructor-report-backdrop" role="dialog" aria-modal="true" aria-labelledby="instructor-report-title">
+  <div class="modal" id="instructor-report-content" style="max-width:560px;"></div>
+</div>
+
 <script type="module">
 import {
   schoolDate, shiftDay, schoolInstant, timestampMs, moneyCents, priceCents, payCents, totalCents,
   durationOf, lessonEnd, unpaid, payable, taught, holdsTime, slotsFor, lunchFor, absenceOverlaps,
   scheduleIssue, cashForDay, paymentEntries, instructorRateCents, instructorRateTier, GROUP_RATE_TIERS, groupRateFor,
-  normalizeInternationalPhone
+  normalizeInternationalPhone, instructorStatistics
 } from './domain.js';
 /* =====================================================================
    FIREBASE SETUP — patrz SETUP.txt dla pełnej instrukcji.
@@ -1272,7 +1281,7 @@ if ('serviceWorker' in navigator) {
            • przerysowanie z bazy nie kasuje wpisywanej notatki/ustawień
            • większe cele dotykowe, obsługa klawiatury, zoom niezablokowany
 ===================================================================== */
-const APP_VERSION = '1.29.6';
+const APP_VERSION = '1.29.7';
 document.querySelectorAll('.app-version').forEach(el => el.textContent = 'v' + APP_VERSION);
 
 const LEVELS = [
@@ -1576,10 +1585,11 @@ onAuthStateChanged(auth, async (user)=>{
     document.getElementById('main-content').replaceChildren();
     closeWizard();
     for(const id of MODAL_IDS) document.getElementById(id)?.classList.remove('active');
-    for(const id of ['lesson-edit-modal-content','pay-modal-content','student-modal-content','absence-modal-content']){
+    for(const id of ['lesson-edit-modal-content','pay-modal-content','student-modal-content','absence-modal-content','instructor-report-content']){
       document.getElementById(id)?.replaceChildren();
     }
     paymentDraft=null; studentDetailOpen=null; editingLessonId=null; wData=null;
+    statsPeriod=null;
     closeStudentContact();
     scheduleInstructorFilter=''; dayNotesOpen=false;
     return;
@@ -3312,37 +3322,61 @@ window.removeInstructor = async function(uid){
 };
 
 /* ============ STATS PAGE (operator) ============ */
+let statsPeriod = null;
+function statsPeriodLabel(period){
+  return period==='all' ? 'Cały okres' : MONTHS[Number(period.slice(5))-1] + ' ' + period.slice(0,4);
+}
+
+function instructorReport(period){
+  const records = period==='all' ? lessons : lessons.filter(l=>l.date.startsWith(period+'-'));
+  return instructorStatistics(records,settings);
+}
+
+window.setStatsPeriod = function(period){
+  if(currentUser?.role!=='operator' || period!=='all' && !/^\d{4}-(0[1-9]|1[0-2])$/.test(period)) return;
+  statsPeriod = period;
+  renderPage();
+  document.getElementById('stats-period')?.focus();
+};
+
 function renderStatsPage(main){
-  const monthStr = todayISO().slice(0,7);
-  const monthLessons = lessons.filter(l=>l.date.startsWith(monthStr) && l.status!=='cancelled' && l.status!=='noshow');
-  const doneLessons = monthLessons.filter(l=>taught(l,settings));
-  const totalRevenue = totalCents(doneLessons,priceCents)/100;
-  const totalPayout = totalCents(doneLessons,payCents)/100;
-  const due = totalCents(doneLessons.filter(isUnpaid),priceCents)/100;
-  const byInstructor = new Map();
-  for(const l of monthLessons){
-    if(!byInstructor.has(l.instructorId)) byInstructor.set(l.instructorId,
-      {name:l.instructorName, planned:0, done:0, payout:0});
-    const row = byInstructor.get(l.instructorId);
-    if(taught(l,settings)){
-      row.done++;
-      row.payout += payCents(l);
-    }else if(!l.archivedAt) row.planned++;
-  }
-  const rows = [...byInstructor.values()].sort((a,b)=>b.done-a.done);
+  const currentMonth = todayISO().slice(0,7);
+  const period = statsPeriod ?? currentMonth;
+  const availableMonths = [...new Set([currentMonth,...lessons.map(l=>l.date.slice(0,7))])]
+    .filter(month=>/^\d{4}-(0[1-9]|1[0-2])$/.test(month)).sort().reverse();
+  const rows = instructorReport(period);
+  const totalRevenue = totalCents(rows,r=>r.value)/100;
+  const totalPayout = totalCents(rows,r=>r.payout)/100;
+  const due = totalCents(rows,r=>r.outstanding)/100;
   main.innerHTML = `
-    <div class="page-head"><div><div class="page-sub">${MONTHS[Number(monthStr.slice(5))-1]} ${monthStr.slice(0,4)}</div><h1>Statystyki</h1></div></div>
+    <div class="page-head">
+      <h1>Statystyki</h1>
+      <div class="field stats-period">
+        <label for="stats-period">Okres</label>
+        <select id="stats-period" onchange="setStatsPeriod(this.value)">
+          <option value="all" ${period==='all'?'selected':''}>Cały okres</option>
+          ${availableMonths.map(month=>`<option value="${month}" ${month===period?'selected':''}>${statsPeriodLabel(month)}</option>`).join('')}
+        </select>
+      </div>
+    </div>
     <div class="stats-grid">
-      <div class="stat c-lv2"><div class="num">${doneLessons.length}</div><div class="lbl">Odbyte zajęcia</div></div>
+      <div class="stat c-lv2"><div class="num">${rows.reduce((sum,row)=>sum+row.total,0)}</div><div class="lbl">Wszystkie zapisy</div></div>
+      <div class="stat c-lv1"><div class="num">${rows.reduce((sum,row)=>sum+row.attended,0)}</div><div class="lbl">Odbyte zajęcia</div></div>
       <div class="stat c-lv5"><div class="num">${fmtMoney(totalRevenue)}</div><div class="lbl">Wartość odbytych zajęć</div></div>
+      <div class="stat"><div class="num">${fmtMoney(totalPayout)}</div><div class="lbl">Naliczono instruktorom</div></div>
       <div class="stat"><div class="num">${fmtMoney(totalRevenue-totalPayout)}</div><div class="lbl">Wartość po naliczeniu wypłat</div></div>
       <div class="stat c-danger"><div class="num">${fmtMoney(due)}</div><div class="lbl">Do zapłaty za odbyte zajęcia</div></div>
     </div>
     <div class="card">
-      <h3>Instruktorzy w tym miesiącu</h3>
-      ${rows.length===0 ? '<div class="empty-state">Brak zajęć w tym miesiącu.</div>' :
-      `<div class="table-wrap"><table><thead><tr><th>Instruktor</th><th>Zaplanowane lub do potwierdzenia</th><th>Odbyte zajęcia</th><th>Naliczona wypłata</th></tr></thead>
-      <tbody>${rows.map(r=>`<tr><td class="name-cell"><div class="name-inner">${avatarHtml(r.name)}<b>${esc(r.name)}</b></div></td><td>${r.planned}</td><td>${r.done}</td><td>${fmtMoney(r.payout/100)}</td></tr>`).join('')}</tbody></table></div>`}
+      <h3>Wyniki instruktorów</h3>
+      ${rows.length===0 ? '<div class="empty-state">Brak zajęć w wybranym okresie.</div>' :
+      `<div class="table-wrap"><table><thead><tr><th>Instruktor</th><th>Wszystkie zapisy</th><th>Odbyte zajęcia</th><th>W planie lub do potwierdzenia</th><th>Naliczona wypłata</th><th></th></tr></thead>
+      <tbody>${rows.map(row=>{
+        const name = instructors.find(i=>i.uid===row.id)?.name || row.name || 'Bez instruktora';
+        return `<tr><td class="name-cell"><div class="name-inner">${avatarHtml(name)}<b>${esc(name)}</b></div></td>
+          <td>${row.total}</td><td>${row.attended}</td><td>${row.planned+row.unconfirmed}</td><td>${fmtMoney(row.payout/100)}</td>
+          <td><button type="button" class="icon-btn" aria-haspopup="dialog" aria-label="Szczegóły instruktora: ${esc(name)}" onclick="openInstructorReport('${escAttr(row.id)}')">Szczegóły</button></td></tr>`;
+      }).join('')}</tbody></table></div>`}
     </div>
     <div class="card">
       <h3>Eksport danych</h3>
@@ -3350,6 +3384,36 @@ function renderStatsPage(main){
       <button class="btn btn-outline" onclick="exportLessonsJson()">Pełne rekordy zajęć (JSON)</button>
     </div>`;
 }
+
+window.openInstructorReport = function(id){
+  if(currentUser?.role!=='operator') return;
+  const period = statsPeriod ?? todayISO().slice(0,7);
+  const row = instructorReport(period).find(item=>item.id===id);
+  if(!row) return;
+  const name = instructors.find(i=>i.uid===id)?.name || row.name || 'Bez instruktora';
+  const metrics = [
+    ['Wszystkie zapisy',row.total], ['Odbyte zajęcia',row.attended],
+    ['Odbyte indywidualne',row.individual], ['Odbyte grupowe',row.group],
+    ['Zaplanowane',row.planned], ['Do potwierdzenia',row.unconfirmed],
+    ['Odwołane',row.cancelled], ['Nieobecność ucznia',row.noshow]
+  ];
+  if(row.archived) metrics.push(['Pozostałe w archiwum',row.archived]);
+  const amounts = [
+    ['Naliczona wypłata',row.payout],
+    ['Średnia wypłata za odbyte zajęcia',row.attended ? Math.round(row.payout/row.attended) : null],
+    ['Wartość odbytych zajęć',row.value], ['Do zapłaty przez klientów',row.outstanding]
+  ];
+  const renderMetrics = items=>items.map(([label,value])=>`<div><dt>${label}</dt><dd>${value}</dd></div>`).join('');
+  document.getElementById('instructor-report-content').innerHTML = `
+    <div class="page-sub">${statsPeriodLabel(period)}</div>
+    <h3 id="instructor-report-title" tabindex="-1">${esc(name)}</h3>
+    <dl class="report-breakdown">${renderMetrics(metrics)}</dl>
+    <h3>Rozliczenia</h3>
+    <dl class="report-breakdown">${renderMetrics(amounts.map(([label,value])=>[label,value===null?'—':fmtMoney(value/100)]))}</dl>
+    <button type="button" class="btn btn-outline" onclick="this.closest('.modal-backdrop').classList.remove('active')">Zamknij</button>`;
+  document.getElementById('instructor-report-backdrop').classList.add('active');
+  document.getElementById('instructor-report-title').focus();
+};
 
 function downloadData(content,type,filename){
   const url = URL.createObjectURL(new Blob([content],{type}));
@@ -4672,7 +4736,7 @@ enhanceA11y();
 /* ============ GLOBALNA OBSŁUGA KLAWIATURY I OKIEN ============
    Enter loguje, Escape zamyka otwarte okno/menu, kliknięcie w ciemne tło
    zamyka okno — standardowe zachowania, których brakowało. */
-const MODAL_IDS = ['student-contact-backdrop','instructor-modal-backdrop','student-modal-backdrop','absence-modal-backdrop','lesson-edit-modal-backdrop','pay-modal-backdrop'];
+const MODAL_IDS = ['instructor-report-backdrop','student-contact-backdrop','instructor-modal-backdrop','student-modal-backdrop','absence-modal-backdrop','lesson-edit-modal-backdrop','pay-modal-backdrop'];
 
 document.addEventListener('keydown', (e)=>{
   if(e.key === 'Enter'){

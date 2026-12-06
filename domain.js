@@ -96,6 +96,34 @@ export const taught = (lesson, config, now = Date.now()) => lesson.status === 'c
 export const overlaps = (aStart, aEnd, bStart, bEnd) => aStart < bEnd && bStart < aEnd;
 export const holdsTime = lesson => !lesson.archivedAt && lesson.status !== 'cancelled' && lesson.status !== 'noshow';
 
+export function instructorStatistics(records, config, now = Date.now()) {
+  const rows = new Map();
+  for (const lesson of records) {
+    const id = lesson.instructorId || '';
+    if (!rows.has(id)) rows.set(id, {
+      id, name: lesson.instructorName, total: 0, attended: 0, individual: 0, group: 0,
+      planned: 0, unconfirmed: 0, cancelled: 0, noshow: 0, archived: 0,
+      payout: 0, value: 0, outstanding: 0
+    });
+    const row = rows.get(id);
+    row.total++;
+    if (lesson.status === 'cancelled') row.cancelled++;
+    else if (lesson.status === 'noshow') row.noshow++;
+    else if (taught(lesson, config, now)) {
+      row.attended++;
+      if (isGroupLesson(lesson)) row.group++;
+      else row.individual++;
+      row.payout += payCents(lesson);
+      row.value += priceCents(lesson) ?? 0;
+      if (unpaid(lesson)) row.outstanding += priceCents(lesson) ?? 0;
+    } else if (lesson.archivedAt) row.archived++;
+    else if (lessonEnd(lesson, config) <= now) row.unconfirmed++;
+    else row.planned++;
+  }
+  return [...rows.values()].sort((a,b)=>b.attended-a.attended || b.total-a.total ||
+    (a.name || '').localeCompare(b.name || '', 'pl'));
+}
+
 export function lunchFor(date, config) {
   const day = new Date(`${date}T12:00:00Z`).getUTCDay();
   const override = config.lunchBreakOverrides?.[day];
