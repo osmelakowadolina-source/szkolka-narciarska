@@ -89,10 +89,15 @@ export function unpaid(lesson) {
 }
 
 export function payable(lesson, config, now = Date.now()) {
-  return lesson.status === 'completed' && unpaid(lesson) && (priceCents(lesson) ?? 0) > 0 && lessonEnd(lesson, config) <= now;
+  return taught(lesson, config, now) && unpaid(lesson) && (priceCents(lesson) ?? 0) > 0;
 }
 
-export const taught = (lesson, config, now = Date.now()) => lesson.status === 'completed' && lessonEnd(lesson, config) <= now;
+export function taught(lesson, config, now = Date.now()) {
+  const status = lesson.status ?? 'planned';
+  return (status === 'completed' || status === 'planned' && !lesson.archivedAt)
+    && lessonEnd(lesson, config) <= now;
+}
+
 export const overlaps = (aStart, aEnd, bStart, bEnd) => aStart < bEnd && bStart < aEnd;
 export const holdsTime = lesson => !lesson.archivedAt && lesson.status !== 'cancelled' && lesson.status !== 'noshow';
 
@@ -102,7 +107,7 @@ export function instructorStatistics(records, config, now = Date.now()) {
     const id = lesson.instructorId || '';
     if (!rows.has(id)) rows.set(id, {
       id, name: lesson.instructorName, total: 0, attended: 0, individual: 0, group: 0,
-      planned: 0, unconfirmed: 0, cancelled: 0, noshow: 0, archived: 0,
+      planned: 0, cancelled: 0, noshow: 0, archived: 0,
       payout: 0, value: 0, outstanding: 0
     });
     const row = rows.get(id);
@@ -117,7 +122,6 @@ export function instructorStatistics(records, config, now = Date.now()) {
       row.value += priceCents(lesson) ?? 0;
       if (unpaid(lesson)) row.outstanding += priceCents(lesson) ?? 0;
     } else if (lesson.archivedAt) row.archived++;
-    else if (lessonEnd(lesson, config) <= now) row.unconfirmed++;
     else row.planned++;
   }
   return [...rows.values()].sort((a,b)=>b.attended-a.attended || b.total-a.total ||
