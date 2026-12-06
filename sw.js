@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'szkolka-shell:';
-const CACHE_NAME = CACHE_PREFIX + self.registration.scope + ':1.29.5';
+const CACHE_NAME = CACHE_PREFIX + self.registration.scope + ':1.29.6';
 const SHELL_FILES = [
   './index.html', './domain.js', './manifest.json', './apple-touch-icon.png',
   './icon-192.png', './icon-512.png', './icon-maskable-192.png', './icon-maskable-512.png'

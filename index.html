@@ -892,6 +892,25 @@ details.edit-more[open]{padding-bottom:6px;}
   <div class="modal" id="lesson-edit-modal-content"></div>
 </div>
 
+<div class="modal-backdrop" id="student-contact-backdrop" role="dialog" aria-modal="true" aria-labelledby="student-contact-title">
+  <div class="modal">
+    <h3 id="student-contact-title">Popraw dane ucznia</h3>
+    <form onsubmit="saveStudentContact(event)">
+      <div class="field"><label for="student-contact-name">Imię i nazwisko</label>
+        <input id="student-contact-name" maxlength="120" required>
+      </div>
+      <div class="field"><label for="student-contact-phone">Telefon</label>
+        <input id="student-contact-phone" type="tel" inputmode="tel" maxlength="32" aria-describedby="student-contact-hint">
+        <small id="student-contact-hint">Numer zagraniczny wpisz z kierunkowym. Puste pole usuwa telefon.</small>
+      </div>
+      <p class="form-help">Zmiana obejmie wszystkie zapisy tego ucznia.</p>
+      <div id="student-contact-error" class="field-error" role="alert"></div>
+      <button type="submit" class="btn btn-primary" id="student-contact-save">Zapisz dane</button>
+      <button type="button" class="btn btn-outline" onclick="closeStudentContact()">Anuluj</button>
+    </form>
+  </div>
+</div>
+
 <script type="module">
 import {
   schoolDate, shiftDay, schoolInstant, timestampMs, moneyCents, priceCents, payCents, totalCents,
@@ -1253,7 +1272,7 @@ if ('serviceWorker' in navigator) {
            • przerysowanie z bazy nie kasuje wpisywanej notatki/ustawień
            • większe cele dotykowe, obsługa klawiatury, zoom niezablokowany
 ===================================================================== */
-const APP_VERSION = '1.29.5';
+const APP_VERSION = '1.29.6';
 document.querySelectorAll('.app-version').forEach(el => el.textContent = 'v' + APP_VERSION);
 
 const LEVELS = [
@@ -1561,6 +1580,7 @@ onAuthStateChanged(auth, async (user)=>{
       document.getElementById(id)?.replaceChildren();
     }
     paymentDraft=null; studentDetailOpen=null; editingLessonId=null; wData=null;
+    closeStudentContact();
     scheduleInstructorFilter=''; dayNotesOpen=false;
     return;
   }
@@ -2467,6 +2487,7 @@ function renderLessonEditModal(){
       <div><h3 style="font-size:20px;">${esc(l.studentName)}</h3><div style="color:var(--mist-dim);font-size:13px;">${phoneLabel(l.studentPhone)}</div></div>
       <button class="wizard-close" style="font-size:22px;" onclick="closeLessonEditModal()">✕</button>
     </div>
+    ${currentUser.role==='operator' ? `<button type="button" class="icon-btn" style="margin-bottom:14px;" onclick="openStudentContact('${escAttr(l.studentName)}','${escAttr(l.studentPhone)}')">Popraw dane ucznia</button>` : ''}
 
     ${changed ? `<div class="edit-summary"><span class="was">${fmtWhen(l.date,l.time,l.instructorName)}</span><span>→</span><b>${fmtWhen(d.date,d.time||'—',d.instructorName)}</b></div>` : ''}
 
@@ -2671,6 +2692,109 @@ function studentKey(name, phone){
 function studentDocId(key){
   return encodeURIComponent(key).replace(/\./g,'%2E');
 }
+
+let studentContactDraft = null;
+window.openStudentContact = function(name, phone){
+  if(currentUser?.role!=='operator') return;
+  studentContactDraft = {name,phone:String(phone ?? '')};
+  document.getElementById('student-contact-name').value = name;
+  document.getElementById('student-contact-phone').value = phone ?? '';
+  document.getElementById('student-contact-error').textContent = '';
+  document.getElementById('student-contact-save').disabled = false;
+  document.getElementById('student-contact-backdrop').classList.add('active');
+  document.getElementById('student-contact-name').focus();
+};
+
+window.closeStudentContact = function(){
+  studentContactDraft = null;
+  document.getElementById('student-contact-backdrop').classList.remove('active');
+  document.getElementById('student-contact-name').value = '';
+  document.getElementById('student-contact-phone').value = '';
+};
+
+async function updateStudentContact(before, name, phone){
+  const originalKey = studentKey(before.name,before.phone);
+  const newKey = studentKey(name,phone);
+  const oldNote = doc(db,'students',studentDocId(originalKey));
+  const newNote = doc(db,'students',studentDocId(newKey));
+  return runTransaction(db,async tx=>{
+    const snapshot = await getDocsFromServer(collection(db,'lessons'));
+    const matching = snapshot.docs.filter(d=>studentKey(d.data().studentName,d.data().studentPhone)===originalKey);
+    if(!matching.length) throw new Error('Dane ucznia już zmieniono. Otwórz ponownie jego historię.');
+    if(matching.length>450) throw new Error('Za dużo zapisów, aby zmienić je w jednej operacji.');
+    if(newKey!==originalKey && snapshot.docs.some(d=>studentKey(d.data().studentName,d.data().studentPhone)===newKey)){
+      throw new Error('Uczeń z tym imieniem i numerem już istnieje. Sprawdź dane przed zapisaniem.');
+    }
+    const [previousNote,targetNote,...current] = await Promise.all([
+      tx.get(oldNote), newKey!==originalKey ? tx.get(newNote) : null,
+      ...matching.map(d=>tx.get(d.ref))
+    ]);
+    if(targetNote?.exists()) throw new Error('Istnieje już opis ucznia z tymi danymi.');
+    if(current.some(d=>!d.exists() || studentKey(d.data().studentName,d.data().studentPhone)!==originalKey)){
+      throw new Error('Dane ucznia zmieniły się podczas edycji. Otwórz ponownie jego historię.');
+    }
+    const note = previousNote.exists() ? {...previousNote.data(), studentName:name, studentPhone:phone} : null;
+    if(note){
+      tx.set(newNote,note);
+      if(newKey!==originalKey) tx.delete(oldNote);
+    }
+    const renamed = current.map(d=>{
+      const lesson = d.data();
+      const changes = {studentName:name, studentPhone:phone};
+      if(phone!==String(lesson.studentPhone ?? '') && holdsTime(lesson) && schoolInstant(lesson.date,lesson.time)>Date.now()){
+        changes.reminderSent = false;
+        changes.reminderSentAt = null;
+      }
+      tx.update(d.ref,changes);
+      return {id:d.id,...changes};
+    });
+    return {renamed,note};
+  });
+}
+
+window.saveStudentContact = async function(event){
+  event.preventDefault();
+  const draft = studentContactDraft;
+  const button = document.getElementById('student-contact-save');
+  if(!draft || currentUser?.role!=='operator' || button.disabled) return;
+  const error = document.getElementById('student-contact-error');
+  const name = document.getElementById('student-contact-name').value.trim().replace(/\s+/g,' ');
+  const raw = document.getElementById('student-contact-phone').value.trim();
+  const digits = raw.replace(/[\s().-]/g,'');
+  const phone = raw===draft.phone || !raw ? raw : normalizeInternationalPhone(/^\d{9}$/.test(digits) ? '+48'+digits : raw);
+  if(!name || name.length>120){ error.textContent = 'Wpisz poprawne imię i nazwisko.'; return; }
+  if(phone===null){ error.textContent = 'Wpisz 9 cyfr lub pełny numer z kierunkowym.'; return; }
+  if(name===draft.name && phone===draft.phone){ closeStudentContact(); return; }
+  if(!navigator.onLine){ error.textContent = 'Zmiana danych wymaga połączenia z internetem.'; return; }
+  error.textContent = '';
+  button.disabled = true;
+  try{
+    const {renamed,note} = await updateStudentContact(draft,name,phone);
+    if(studentContactDraft!==draft) return;
+    const previousKey = studentKey(draft.name,draft.phone);
+    const changed = new Map(renamed.map(l=>[l.id,l]));
+    lessons = lessons.map(l=>changed.has(l.id) ? {...l,...changed.get(l.id)} : l);
+    if(note){
+      delete studentNotes[studentDocId(previousKey)];
+      studentNotes[studentDocId(studentKey(name,phone))] = note;
+    }
+    closeStudentContact();
+    if(studentDetailOpen && document.getElementById('student-modal-backdrop').classList.contains('active') &&
+      studentKey(studentDetailOpen.name,studentDetailOpen.phone)===previousKey){
+      const noteDraft = document.getElementById('student-notes-input')?.value;
+      openStudentDetail(name,phone);
+      if(noteDraft!==undefined) document.getElementById('student-notes-input').value = noteDraft;
+    }
+    if(changed.has(editingLessonId) && document.getElementById('lesson-edit-modal-backdrop').classList.contains('active')){
+      captureEditFormState();
+      renderLessonEditModal();
+    }
+    renderPage();
+    showToast('Dane ucznia poprawione');
+  }catch(e){ if(studentContactDraft===draft) error.textContent = e.message || 'Nie udało się zapisać danych.'; }
+  finally{ if(studentContactDraft===draft) button.disabled = false; }
+};
+
 function buildStudentsMap(){
   const map = new Map();
   lessons.filter(l=>!l.archivedAt).forEach(l=>{
@@ -2950,6 +3074,7 @@ window.openStudentDetail = function(name, phone){
       <div class="name-cell">${avatarHtml(name)}<div><h3 style="font-size:22px;">${esc(name)}</h3><div style="color:var(--mist-dim);font-size:13px;">${phoneLabel(phone)}</div></div></div>
       <button class="wizard-close" style="font-size:24px;" onclick="closeStudentModal()">✕</button>
     </div>
+    ${currentUser.role==='operator' ? `<button type="button" class="icon-btn" style="margin-bottom:14px;" onclick="openStudentContact('${escAttr(name)}','${escAttr(phone)}')">Popraw dane ucznia</button>` : ''}
 
     <div class="field">
       <label>Opis ucznia ${existingNote.updatedByName ? `<span style="text-transform:none;letter-spacing:0;color:var(--mist-dim);">— ostatnio: ${esc(existingNote.updatedByName)}</span>` : ''}</label>
@@ -4547,7 +4672,7 @@ enhanceA11y();
 /* ============ GLOBALNA OBSŁUGA KLAWIATURY I OKIEN ============
    Enter loguje, Escape zamyka otwarte okno/menu, kliknięcie w ciemne tło
    zamyka okno — standardowe zachowania, których brakowało. */
-const MODAL_IDS = ['instructor-modal-backdrop','student-modal-backdrop','absence-modal-backdrop','lesson-edit-modal-backdrop','pay-modal-backdrop'];
+const MODAL_IDS = ['student-contact-backdrop','instructor-modal-backdrop','student-modal-backdrop','absence-modal-backdrop','lesson-edit-modal-backdrop','pay-modal-backdrop'];
 
 document.addEventListener('keydown', (e)=>{
   if(e.key === 'Enter'){
@@ -4560,7 +4685,11 @@ document.addEventListener('keydown', (e)=>{
   }
   if(e.key === 'Escape'){
     const open = MODAL_IDS.find(id=>document.getElementById(id)?.classList.contains('active'));
-    if(open){ document.getElementById(open).classList.remove('active'); return; }
+    if(open){
+      if(open==='student-contact-backdrop') closeStudentContact();
+      else document.getElementById(open).classList.remove('active');
+      return;
+    }
     if(document.querySelector('.sidebar')?.classList.contains('drawer-open')){ closeMobileDrawer(); return; }
     if(document.getElementById('wizard-overlay')?.classList.contains('active')) closeWizard();
   }
@@ -4569,7 +4698,11 @@ document.addEventListener('keydown', (e)=>{
 // klik w ciemne tło (a nie w samo okno) zamyka okno
 MODAL_IDS.forEach(id=>{
   const el = document.getElementById(id);
-  if(el) el.addEventListener('click', (e)=>{ if(e.target === el) el.classList.remove('active'); });
+  if(el) el.addEventListener('click', (e)=>{
+    if(e.target!==el) return;
+    if(id==='student-contact-backdrop') closeStudentContact();
+    else el.classList.remove('active');
+  });
 });
 
 async function createLessonsForDay(date, times, base, customTime){
