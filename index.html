@@ -1281,7 +1281,7 @@ if ('serviceWorker' in navigator) {
            • przerysowanie z bazy nie kasuje wpisywanej notatki/ustawień
            • większe cele dotykowe, obsługa klawiatury, zoom niezablokowany
 ===================================================================== */
-const APP_VERSION = '1.29.8';
+const APP_VERSION = '1.29.9';
 document.querySelectorAll('.app-version').forEach(el => el.textContent = 'v' + APP_VERSION);
 
 const LEVELS = [
@@ -3856,7 +3856,14 @@ async function loadInstructorConfig(tx, instructorId){
 
 async function loadDay(tx, date, instructorId, needSchedule = true){
   const ref = dayRevisionRef(date, instructorId);
-  await tx.get(ref);
+  try{
+    await tx.get(ref);
+  }catch(error){
+    if(error.code!=='permission-denied') throw error;
+    const denied = new Error('Brak dostępu do grafiku w Firestore. Operator powinien opublikować reguły z tej wersji aplikacji i ponownie się zalogować.');
+    denied.code = 'schedule-access-denied';
+    throw denied;
+  }
   if(!needSchedule) return {ref};
   const [pricing, lessonSnap, absenceSnap] = await Promise.all([
     loadInstructorConfig(tx,instructorId),
@@ -4111,7 +4118,8 @@ function actionsHtml(nextEnabled, isLast){
     ? `<button class="btn btn-outline" onclick="wizardStepBack()">Wstecz</button>`
     : `<button class="btn btn-outline" onclick="closeWizard()">Anuluj</button>`;
   const nextBtn = `<button class="btn btn-primary" id="wizard-next-btn" ${nextEnabled?'':'disabled'} onclick="${isLast?'submitWizard()':'wizardStepNext()'}">${isLast?'Zatwierdź zapis':'Dalej'}</button>`;
-  return `<div class="wizard-actions">${backBtn}${nextBtn}</div>`;
+  return `${isLast && wData.bookingError ? `<div id="wizard-booking-error" class="edit-warn" role="alert" tabindex="-1">${esc(wData.bookingError)}</div>` : ''}
+    <div class="wizard-actions">${backBtn}${nextBtn}</div>`;
 }
 
 /* Tryb "różne godziny w różne dni" działa tylko przy więcej niż jednym dniu */
@@ -4163,7 +4171,7 @@ function wizardInfoHtml(){
   </div>`;
 }
 
-window.wizardStepBack = function(){ wStep--; renderLiftTrack(); renderWizardStep(); };
+window.wizardStepBack = function(){ wData.bookingError = ''; wStep--; renderLiftTrack(); renderWizardStep(); };
 window.wizardStepNext = function(){ wStep++; renderLiftTrack(); renderWizardStep(); };
 
 function renderWizardStep(){
@@ -4792,6 +4800,8 @@ window.submitWizard = async function(){
     groupSize, notes:data.notes.trim(), createdBy:currentUser.uid
   };
   const requests = dates.map(date=>({date,times:timesFor(date),customTime:isPerDay()?data.customByDate[date]:data.customTime}));
+  data.bookingError = '';
+  document.getElementById('wizard-booking-error')?.remove();
   button.disabled = true;
   button.textContent = 'Zapisywanie…';
   try{
@@ -4799,8 +4809,16 @@ window.submitWizard = async function(){
     if(wData!==data) return;
     const saved = results.reduce((sum,result)=>sum+(result.status==='fulfilled'?result.value:0),0);
     const failed = requests.filter((_,i)=>results[i].status==='rejected');
-    const details = results.flatMap((result,i)=>result.status==='rejected'
-      ? [fmtDatePL(requests[i].date) + ': ' + (result.reason?.message || 'błąd zapisu')] : []);
+    const failures = new Map();
+    results.forEach((result,i)=>{
+      if(result.status!=='rejected') return;
+      const {code,message} = result.reason ?? {};
+      const detail = code==='permission-denied'
+        ? 'Firestore odmówił zapisu. Sprawdź uprawnienia konta do tego instruktora oraz reguły z tej wersji aplikacji.'
+        : message || 'Błąd zapisu.';
+      if(!failures.has(detail)) failures.set(detail,[]);
+      failures.get(detail).push(fmtDatePL(requests[i].date));
+    });
     if(failed.length){
       if(saved){
         data.dates = failed.map(r=>r.date);
@@ -4810,8 +4828,12 @@ window.submitWizard = async function(){
           syncTime();
         }
       }
-      showToast('Zapisano ' + saved + ' zajęć. ' + details.join(' · '));
+      const heading = saved ? 'Zapisano ' + saved + ' zajęć. W formularzu pozostały terminy do ponowienia.' : 'Nie zapisano zajęć.';
+      data.bookingError = heading + ' ' + [...failures].map(([message,days])=>days.join(', ') + ' — ' + message).join(' ');
       renderWizardStep();
+      const error = document.getElementById('wizard-booking-error');
+      error?.focus({preventScroll:true});
+      error?.scrollIntoView({block:'nearest'});
       return;
     }
     showToast('Zapisano zajęcia (' + saved + ')');
