@@ -88,8 +88,9 @@ export function unpaid(lesson) {
     && lesson.paymentStatus !== 'paid' && lesson.paymentStatus !== 'refunded' && priceCents(lesson) !== 0;
 }
 
-export function payable(lesson, config, now = Date.now()) {
-  return taught(lesson, config, now) && unpaid(lesson) && (priceCents(lesson) ?? 0) > 0;
+export function payable(lesson) {
+  const status = lesson.status ?? 'planned';
+  return (status === 'planned' || status === 'completed') && unpaid(lesson) && (priceCents(lesson) ?? 0) > 0;
 }
 
 export function taught(lesson, config, now = Date.now()) {

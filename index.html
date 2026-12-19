@@ -1281,7 +1281,7 @@ if ('serviceWorker' in navigator) {
            • przerysowanie z bazy nie kasuje wpisywanej notatki/ustawień
            • większe cele dotykowe, obsługa klawiatury, zoom niezablokowany
 ===================================================================== */
-const APP_VERSION = '1.29.9';
+const APP_VERSION = '1.30.0';
 document.querySelectorAll('.app-version').forEach(el => el.textContent = 'v' + APP_VERSION);
 
 const LEVELS = [
@@ -1414,9 +1414,9 @@ function displayLessonStatus(l){
   if(taught(l,settings)) return 'completed';
   return l.status==='completed' ? 'planned' : l.status;
 }
-function isUnpaid(l){ return unpaid(l); }
+function payableAfterLesson(l){ return payable(l) && taught(l, settings); }
 function isOverdue(l){
-  if(!payable(l, settings)) return false;
+  if(!payableAfterLesson(l)) return false;
   const grace = (settings.paymentGraceMinutes ?? 20) * 60000;
   return Date.now() > lessonEndsAtMs(l) + grace;
 }
@@ -1433,7 +1433,7 @@ function fmtOverdue(mins){
 /* Zestawienie długów pogrupowane po kursancie */
 function outstandingByStudent(){
   const map = new Map();
-  lessons.filter(l=>payable(l, settings)).forEach(l=>{
+  lessons.filter(payableAfterLesson).forEach(l=>{
     const k = studentKey(l.studentName, l.studentPhone);
     if(!map.has(k)) map.set(k, {key:k, name:l.studentName, phone:l.studentPhone, lessons:[], total:0, oldestMs:Infinity, overdueCount:0});
     const s = map.get(k);
@@ -2398,7 +2398,7 @@ function schedulePaymentStatus(lesson, canManage){
       : '<span class="lesson-state paid">✓ Opłacone</span>';
   }
   if(lesson.paymentStatus==='refunded') return '<span class="lesson-state">Zwrócono</span>';
-  if(payable(lesson,settings)){
+  if(payable(lesson)){
     const overdue = isOverdue(lesson);
     if(canManage) return `<button type="button" class="icon-btn lesson-state ${overdue?'overdue':'due'} payment-status-btn" title="${overdue?'Zapisz zaległą wpłatę':'Zapisz pełną wpłatę'}" onclick="markPaymentPaid('${id}',this)">Do zapłaty</button>`;
     return '<span class="lesson-state due">Do zapłaty</span>';
@@ -2417,15 +2417,11 @@ function paymentControl(l, canManage){
   }
   if(l.status==='cancelled' || l.status==='noshow') return '<span class="badge">Bez należności</span>';
   if(priceCents(l)===0) return '<span class="badge">Bezpłatne</span>';
-  if(canManage && payable(l, settings)){
+  if(canManage && payable(l)){
     return `<button type="button" class="icon-btn payment-status-btn ${isOverdue(l)?'overdue':'due'}" onclick="markPaymentPaid('${escAttr(l.id)}',this)">Do zapłaty</button>`;
   }
-  return `<span class="badge">${payable(l, settings) ? 'Do zapłaty' : 'Po zajęciach'}</span>`;
+  return payable(l) ? '<span class="badge">Do zapłaty</span>' : '<span class="badge">Bez należności</span>';
 }
-
-window.deleteLesson = async function(id){
-  await archiveLesson(id);
-};
 
 /* --- Lesson edit modal: change date/time/instructor/payment/status, or delete --- */
 let editingLessonId = null;
@@ -2562,10 +2558,8 @@ function renderLessonEditModal(){
 
     ${canManage ? `
     <button id="le-save" class="btn btn-primary btn-block" style="margin-bottom:10px;" onclick="saveLessonEdit()">${changed ? '✓ Zapisz nowy termin' : 'Zapisz zmiany'}</button>
-    <div style="display:flex;gap:10px;">
-      <button class="btn btn-gold" style="flex:1;" onclick="openWizardForStudent('${escAttr(l.studentName)}','${escAttr(l.studentPhone)}')">＋ Kolejne zajęcia</button>
-      <button class="btn btn-outline" style="flex:0 0 auto;" onclick="deleteLessonFromEdit()" ${isUnpaid(l) || l.paymentStatus==='paid' ? 'disabled' : ''}>Archiwizuj</button>
-    </div>` : `<div style="color:var(--mist-dim);font-size:13px;margin-top:6px;">Nie masz uprawnień do edycji tych zajęć.</div>`}
+    <button class="btn btn-gold btn-block" onclick="openWizardForStudent('${escAttr(l.studentName)}','${escAttr(l.studentPhone)}')">＋ Kolejne zajęcia</button>
+    <button type="button" class="btn btn-danger btn-block" style="margin-top:10px;" onclick="deleteLessonFromEdit(this)">Usuń zajęcia</button>` : `<div style="color:var(--mist-dim);font-size:13px;margin-top:6px;">Nie masz uprawnień do edycji tych zajęć.</div>`}
   `;
   restoreEditFormState();
 }
@@ -2665,8 +2659,13 @@ window.saveLessonEdit = async function(){
   finally{ if(button) button.disabled = false; }
 };
 
-window.deleteLessonFromEdit = async function(){
-  if(await archiveLesson(editingLessonId)) closeLessonEditModal();
+window.deleteLessonFromEdit = async function(button){
+  const id = editingLessonId;
+  if(button?.disabled) return;
+  if(button) button.disabled = true;
+  try{
+    if(await archiveLesson(id) && editingLessonId===id) closeLessonEditModal();
+  }finally{ if(button) button.disabled = false; }
 };
 
 /* ============ STUDENTS PAGE (operator + instructor) ============ */
@@ -2791,7 +2790,7 @@ function buildStudentsMap(){
     if(!map.has(k)) map.set(k, {key:k, name:l.studentName, phone:l.studentPhone, count:0, lastDate:l.date, level:l.level, debt:0, unpaidCount:0});
     const s = map.get(k);
     s.count++;
-    if(payable(l, settings)){ s.debt += priceCents(l); s.unpaidCount++; }
+    if(payableAfterLesson(l)){ s.debt += priceCents(l); s.unpaidCount++; }
     if(l.date >= s.lastDate){ s.lastDate = l.date; s.level = l.level; }
   });
   return [...map.values()].map(s=>({...s,debt:s.debt/100})).sort((a,b)=>b.lastDate.localeCompare(a.lastDate));
@@ -2808,7 +2807,7 @@ function renderPaymentsPage(main){
   // "dziś" = dzień przyjęcia płatności (paidAt), a nie data zajęć
   const netToday = cashForDay(lessons, todayISO()) / 100;
   const cashToday = cashForDay(lessons, todayISO(), true) / 100;
-  const ready = lessons.filter(l=>payable(l, settings) && !isOverdue(l));
+  const ready = lessons.filter(l=>payableAfterLesson(l) && !isOverdue(l));
   const missingDate = lessons.filter(l=>l.paymentStatus==='paid' && !Number.isFinite(timestampMs(l.paidAt))).length;
 
   main.innerHTML = `
@@ -2850,7 +2849,7 @@ function renderPaymentsPage(main){
           <td>${fmtDatePL([...d.lessons].sort((a,b)=>a.date.localeCompare(b.date))[0].date)}</td>
           <td><div class="actions-cell">
             <button class="icon-btn" onclick="openStudentDetail('${escAttr(d.name)}','${escAttr(d.phone)}')">Historia</button>
-            <button class="btn btn-primary" style="padding:7px 12px;font-size:13px;" onclick="payAllForStudent('${escAttr(d.name)}','${escAttr(d.phone)}')" ${d.lessons.some(l=>payable(l, settings))?'':'disabled'}>Rozlicz gotowe</button>
+            <button class="btn btn-primary" style="padding:7px 12px;font-size:13px;" onclick="payAllForStudent('${escAttr(d.name)}','${escAttr(d.phone)}')">Rozlicz gotowe</button>
           </div></td>
         </tr>`).join('')}
       </tbody></table></div>`}
@@ -2890,7 +2889,7 @@ function openPaymentDialog(records, kind){
 
 window.markPaymentPaid = async function(id, button){
   const lesson = lessons.find(l=>l.id===id);
-  if(!lesson || !payable(lesson,settings)) return;
+  if(!lesson || !payable(lesson)) return;
   await savePayment(makePaymentDraft([lesson],'payment'),button);
 };
 
@@ -2903,7 +2902,7 @@ window.markPaymentUnpaid = async function(id, button){
 
 window.payAllForStudent = function(name, phone){
   const key = studentKey(name, phone);
-  openPaymentDialog(lessons.filter(l=>payable(l, settings) && studentKey(l.studentName,l.studentPhone)===key),'payment');
+  openPaymentDialog(lessons.filter(l=>payableAfterLesson(l) && studentKey(l.studentName,l.studentPhone)===key),'payment');
 };
 
 window.openRefundModal = function(id){
@@ -2934,7 +2933,7 @@ async function commitPayment(draft, method, reason){
       const isPayment = kind==='payment';
       const cents = isPayment ? priceCents(live) : live.paidAmountCents ?? priceCents(live);
       if(cents!==row.cents || cents===null ||
-        (isPayment ? !payable(live, settings) : user.role!=='operator' || live.paymentStatus!=='paid')){
+        (isPayment ? !payable(live) : user.role!=='operator' || live.paymentStatus!=='paid')){
         throw new Error('Rozliczenie lub kwota uległy zmianie. Otwórz okno ponownie.');
       }
       const change = {
@@ -3908,8 +3907,8 @@ async function changeLesson(id, before, changes){
     if(after.status==='noshow' && after.status!==live.status && lessonEndsAtMs(live)>Date.now()){
       throw new Error('Nieobecność kursanta oznacz po zakończeniu terminu.');
     }
-    if(after.archivedAt && (unpaid(live) || live.paymentStatus==='paid')){
-      throw new Error('Rozlicz lub odwołaj zajęcia przed archiwizacją.');
+    if(after.archivedAt && (live.paymentStatus==='paid' || unpaid({...after, archivedAt:null}))){
+      throw new Error('Przed usunięciem zajęć skoryguj oznaczenie płatności lub zapisz zwrot.');
     }
     const payload = {...changes};
     if(changes.clientPriceCents!==undefined) payload.clientPrice = changes.clientPriceCents/100;
@@ -3949,12 +3948,19 @@ async function changeLesson(id, before, changes){
 
 async function archiveLesson(id){
   const lesson = lessons.find(l=>l.id===id);
-  if(!lesson || !confirm('Przenieść zajęcia do archiwum?')) return false;
+  if(!lesson) return false;
+  if(lesson.paymentStatus==='paid'){
+    showToast('Przed usunięciem zajęć skoryguj oznaczenie płatności lub zapisz zwrot.');
+    return false;
+  }
+  if(!confirm(`Usunąć zajęcia z grafiku? ${lesson.studentName}, ${fmtDatePL(lesson.date)} o ${lesson.time}.`)) return false;
   try{
-    await changeLesson(id, lesson, {archivedAt:serverTimestamp()});
-    showToast('Zajęcia przeniesione do archiwum');
+    const changes = {archivedAt:serverTimestamp()};
+    if(unpaid(lesson)) changes.status = 'cancelled';
+    await changeLesson(id, lesson, changes);
+    showToast('Zajęcia usunięte z grafiku');
     return true;
-  }catch(e){ showToast(e.message || 'Błąd archiwizacji'); return false; }
+  }catch(e){ showToast(e.message || 'Nie udało się usunąć zajęć.'); return false; }
 }
 
 /* Siatka godzin dla KONKRETNEGO instruktora (tryb: najpierw instruktor) */
